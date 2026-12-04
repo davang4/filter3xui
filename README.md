@@ -24,7 +24,11 @@ curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz 
 cd filter3xui-main && sudo bash install.sh install
 ```
 
-Then `sudo filter3xui` opens the numbered menu.
+Then `sudo filter3xui` opens the numbered menu. At install time the
+installer asks for the public hostname (default `x3.dar.loc.cc`) and the
+tunnel name (default `filter3xui`); pressing Enter keeps the default,
+typing another name uses it. A non-TTY run keeps the defaults and never
+asks.
 
 ## Tunnel setup
 

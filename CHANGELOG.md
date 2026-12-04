@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1 — 2026-12-04
+
+- Install now asks for the public hostname (default `x3.dar.loc.cc`) and
+  the tunnel name (default `filter3xui`): pressing Enter keeps the
+  default, typing another name uses it. A preset value or a non-TTY run
+  keeps the defaults, so an unattended install never hangs on a
+  question. Both answers are validated.
+
 ## 0.1.0 — 2026-12-04
 
 - First release.

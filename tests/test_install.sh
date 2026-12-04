@@ -55,6 +55,27 @@ else
   ok "no stray bare exit"
 fi
 
+# 6. Install-time naming: hostname/tunnel validation + ask defaults.
+if valid_hostname "x3.dar.loc.cc" && valid_hostname "a-b.example.co.uk" \
+  && ! valid_hostname "bad name" && ! valid_hostname "-bad.example.com" \
+  && ! valid_hostname "example.com/" && ! valid_hostname "no-dot"; then
+  ok "hostname validation"
+else
+  bad "hostname validation"
+fi
+if valid_tunnel_name "filter3xui" && valid_tunnel_name "my_tunnel-1" \
+  && ! valid_tunnel_name "bad name" && ! valid_tunnel_name "bad/name"; then
+  ok "tunnel name validation"
+else
+  bad "tunnel name validation"
+fi
+unset ASK_TEST_VAR
+ask_with_default ASK_TEST_VAR "Test prompt" "x3.dar.loc.cc" </dev/null
+[ "${ASK_TEST_VAR:-}" = "x3.dar.loc.cc" ] && ok "ask default on non-TTY" || bad "ask default on non-TTY"
+ASK_TEST_VAR="custom.example.com"
+ask_with_default ASK_TEST_VAR "Test prompt" "x3.dar.loc.cc" </dev/null
+[ "$ASK_TEST_VAR" = "custom.example.com" ] && ok "ask keeps preset value" || bad "ask keeps preset value"
+
 # 5. No secret is echoed to stdout by save_state / show paths (static check).
 if grep -n 'echo.*VLESS_SERVER_KEY\|echo.*TUNNEL_TOKEN\|echo.*PANEL_PASS' install.sh >/dev/null; then
   bad "a secret is echoed somewhere in install.sh"

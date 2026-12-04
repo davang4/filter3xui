@@ -8,7 +8,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.1.0"
+FILTER3XUI_VERSION="0.1.1"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -87,6 +87,37 @@ require_port_free() {
   fail "port $port ($what) is already in use: ${owner:-unknown process}"
   fail "free it first, or re-run with a different port — nothing was changed"
   return 1
+}
+
+ask_with_default() {
+  # ask_with_default <var-name> <prompt> <default>
+  # Keeps the current value when already set; asks on a TTY (empty answer
+  # keeps the default); uses the default when stdin is not a TTY, so a
+  # piped / unattended install never hangs on a question.
+  local var="$1" prompt="$2" def="$3" cur ans
+  eval "cur=\${$var:-}"
+  if [ -n "$cur" ]; then return 0; fi
+  if [ -t 0 ]; then
+    read -r -p "$prompt [$def]: " ans || ans=""
+    [ -z "$ans" ] && ans="$def"
+    printf -v "$var" '%s' "$ans"
+  else
+    printf -v "$var" '%s' "$def"
+  fi
+}
+
+valid_hostname() {
+  # valid_hostname <name> — dotted labels of letters/digits/hyphens.
+  case "$1" in
+    *..*|.*|*.|*" "*|*"/"*|*":"*) return 1 ;;
+  esac
+  [ "${#1}" -le 253 ] && printf '%s' "$1" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$'
+}
+
+valid_tunnel_name() {
+  # valid_tunnel_name <name> — Cloudflare tunnel names: letters, digits,
+  # hyphen and underscore, 1-64 chars.
+  printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'
 }
 
 backup_before_change() {
@@ -292,6 +323,22 @@ cmd_install() {
     warn "recording the clash in state; the XHTTP inbound itself is unaffected"
   fi
   require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
+
+  # --- names: ask on a TTY, with defaults; a preset value or a non-TTY
+  # run keeps the default, so the install never hangs on a question.
+  ask_with_default HOSTNAME "Public hostname for the tunnel" "x3.dar.loc.cc"
+  while ! valid_hostname "$HOSTNAME"; do
+    warn "not a valid hostname: $HOSTNAME"
+    HOSTNAME=""
+    ask_with_default HOSTNAME "Public hostname for the tunnel" "x3.dar.loc.cc"
+  done
+  ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
+  while ! valid_tunnel_name "$TUNNEL_NAME"; do
+    warn "tunnel name must be letters, digits, - or _: $TUNNEL_NAME"
+    TUNNEL_NAME=""
+    ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
+  done
+  info "hostname: $HOSTNAME — tunnel: $TUNNEL_NAME"
 
   # --- install 3x-ui (non-interactive, pinned version). Re-running keeps
   # the existing DB and panel credentials; the upstream installer does not
