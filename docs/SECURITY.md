@@ -6,15 +6,16 @@
 | --- | --- | --- |
 | Panel login + API token | /etc/x-ui/install-result.env | 600, root only |
 | Tunnel run token | ~/filter3xui/tunnel-token.env | 600 |
-| ML-KEM server decryption key | ~/filter3xui/state.env | 600 |
-| Client UUID + client encryption key | ~/filter3xui/state.env, client link | 600 on disk; the link itself is a credential — share it only with the intended client |
+| Cloudflare API token | nowhere — used once, then unset | never stored, printed or logged |
+| Client UUID | ~/filter3xui/state.env, client link | 600 on disk; the link itself is a credential — share it only with the intended client |
 
 Rules the installer follows: a secret is never printed, never logged,
 never pasted into chat, and never written to a file looser than 600.
-The tunnel token is typed at a hidden prompt (`read -s`); in a pasted
-Termius block a `read` consumes the next pasted line, so the token must
-be typed, not pasted — the installer is run as a file, not a paste, so
-the prompt works.
+The API token and the tunnel run token are typed at hidden prompts
+(`read -s`); in a pasted Termius block a `read` consumes the next pasted
+line, so a token must be typed, not pasted — the installer is run as a
+file, not a paste, so the prompt works. The API token is passed to curl
+through a mode-600 config file, never on the command line.
 
 Note: the tunnel service passes the token on the cloudflared command
 line, so it is visible in `ps` output to root on the server. That is

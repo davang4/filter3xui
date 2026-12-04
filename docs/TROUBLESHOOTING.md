@@ -8,11 +8,38 @@ and re-run. The installer never kills anything by itself.
 
 ## `install` warns: "subscription port 2096 is taken"
 
-The 3x-ui subscription server cannot bind 2096. The XHTTP inbound is
-unaffected. Change it in the panel: Panel Settings → Subscription →
-Subscription Port → pick a free port (e.g. 2097) → restart the panel
-from the panel UI. Record the new port in `~/filter3xui/state.env`
-(SUB_PORT).
+Outdated: the installer (v0.1.3+) picks a free subscription port
+automatically (first free in 2097–2120) and writes it into the 3x-ui DB
+before the first start. If you still see this, the DB port and the
+running port disagree — re-run the one-line install: it keeps the
+database and panel credentials, moves the subscription port, and
+restarts.
+
+## "no zone on this Cloudflare account matches <hostname>"
+
+The API token belongs to a different Cloudflare account than the one
+holding your domain. Check the account name the installer printed
+during token validation, and that the domain is on that account
+(Cloudflare dashboard → the domain must be Active). Or create the API
+token on the account that holds the domain.
+
+## Cloudflare API error: "Invalid access token" / 403
+
+The token is wrong, expired, or lacks a permission. It needs all three:
+Zone | Zone Settings | Read, Zone | DNS | Edit, Account | Cloudflare
+Tunnel | Edit. Create a fresh one at
+https://dash.cloudflare.com/profile/api-tokens (Create Token → Custom
+token) and re-run the install — the token is asked for again on every
+run, it is never stored.
+
+## "could not create tunnel <name>"
+
+A tunnel with that name already exists on the account. Pick another
+name (re-run with `TUNNEL_NAME=another-name`) or delete the old tunnel
+in the dashboard (Zero Trust → Networks → Tunnels) and re-run. On a
+re-run the installer reuses the tunnel already recorded in
+`~/filter3xui/state.env` (TUNNEL_ID), so this only happens for a new
+name.
 
 ## "panel API unreachable — create the XHTTP inbound by hand"
 
@@ -22,14 +49,22 @@ Create the inbound in the panel UI (Inbounds → Add):
 
 - Protocol VLESS, Port = the XHTTP port from `sudo filter3xui show`,
   Listen 127.0.0.1
-- Transmission: XHTTP, Path `<uuid>-vx`, Mode `stream-one`
+- Transmission: XHTTP, Path `<uuid>-vx`, Mode `packet-up`
 - Flow: leave empty (no Vision on XHTTP — Xray rejects it)
-- VLESS Encryption: paste the server decryption key from
-  `~/filter3xui/state.env` (VLESS_SERVER_KEY); if it is `none`, set
-  Decryption to `none`
+- VLESS Encryption: `none` (plain VLESS — the proven settings)
 - Sniffing on, destOverride http, tls, quic
 - Add a client; its UUID must be the VLESS_UUID in state.env (or update
   state.env with the new UUID and re-run `show` for the link)
+
+## "the panel stored different settings than requested"
+
+After creating the inbound, the installer reads it back from the panel
+DB and prints `stored inbound: decryption=..., mode=...`. If either is
+not `none` / `packet-up`, the panel stored something else than the
+proven settings. Check the inbound in the panel UI (Inbounds → the
+filter3xui-xhttp inbound): set Decryption to `none` and XHTTP Mode to
+`packet-up`, save, and restart the panel. Do not test with the old link
+until `sudo filter3xui show` prints `mode=packet-up`.
 
 ## Tunnel service fails: "Registered tunnel connection" never appears
 
@@ -37,7 +72,8 @@ Check the log: `journalctl -u filter3xui-tunnel.service -n 50`.
 Common causes: wrong run token (re-run `sudo filter3xui tunnel-setup`
 and paste the token from Tunnels → filter3xui → Configure), or the
 tunnel's public hostname has no ingress rule (dashboard → the tunnel →
-Public Hostname → `<hostname>` → `http://127.0.0.1:<xhttp-port>`).
+Public Hostname → `<hostname>` → `http://127.0.0.1:<xhttp-port>`; the
+panel hostname must have one too, pointing at the panel port).
 
 ## The client never connects, but the tunnel is up
 
@@ -46,7 +82,8 @@ Public Hostname → `<hostname>` → `http://127.0.0.1:<xhttp-port>`).
 2. Check the inbound is listening: `ss -tln | grep 1308`.
 3. Check the panel: the inbound must show as running, and the client
    must exist with the same UUID as the link.
-4. Do NOT test with SFA — sing-box has no XHTTP, in any version.
+4. Check `sudo filter3xui show` prints `mode=packet-up` in the link.
+5. Do NOT test with SFA — sing-box has no XHTTP, in any version.
 
 ## App shows "connected" but nothing loads
 

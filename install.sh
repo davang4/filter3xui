@@ -1,14 +1,18 @@
 #!/bin/bash
 # filter3xui — 3x-ui panel + VLESS-XHTTP over a Cloudflare named tunnel.
-# Installs MHSanaei 3x-ui alongside an existing filtersui/s-ui setup on the
-# same server, with zero interference: separate ports, services, directories,
-# database, tunnel and DNS record. Never touches ~/sui-vpn or sui-panel.
+# One script, one run: it asks for a Cloudflare API token and the public
+# hostnames, creates the named tunnel + both DNS records by API, installs
+# MHSanaei 3x-ui, creates the VLESS-XHTTP inbound (plain, packet-up — the
+# phone-proven settings), starts cloudflared, and prints the panel URL
+# with username/password plus the client config link. Without an API token
+# it falls back to a dashboard tunnel run token, or to panel-only install
+# with `filter3xui tunnel-setup` later. Never touches ~/sui-vpn or sui-panel.
 # One-command install:
 #   curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz | tar xz
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.1.4"
+FILTER3XUI_VERSION="0.2.0"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -24,9 +28,7 @@ XUI_DIR="/usr/local/x-ui"
 XUI_DB="/etc/x-ui/x-ui.db"
 XUI_RESULT="/etc/x-ui/install-result.env"
 XUI_BIN="/usr/local/x-ui/x-ui"
-XUI_BIN_DIR=${XUI_BIN_DIR:-/usr/local/x-ui/bin}
 XUI_DB=${XUI_DB:-/etc/x-ui/x-ui.db}
-XRAY_BIN="/usr/local/x-ui/bin/xray"
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 TUNNEL_UNIT="/etc/systemd/system/filter3xui-tunnel.service"
 
@@ -46,14 +48,17 @@ save_state() {
   mkdir -p "$D"
   {
     printf 'PANEL_PORT=%s\n' "${PANEL_PORT:-}"
+    printf 'PANEL_HOST=%s\n' "${PANEL_HOST:-}"
     printf 'SUB_PORT=%s\n' "${SUB_PORT:-}"
     printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
+    printf 'XHTTP_MODE=%s\n' "${XHTTP_MODE:-stream-one}"
     printf 'TUNNEL_HOST=%s\n' "${TUNNEL_HOST:-}"
     printf 'TUNNEL_NAME=%s\n' "${TUNNEL_NAME:-filter3xui}"
+    printf 'TUNNEL_ID=%s\n' "${TUNNEL_ID:-}"
+    printf 'CF_MODE=%s\n' "${CF_MODE:-none}"
     printf 'VLESS_UUID=%s\n' "${VLESS_UUID:-}"
     printf 'VLESS_ENKEY=%s\n' "${VLESS_ENKEY:-}"
-    printf 'VLESS_SERVER_KEY=%s\n' "${VLESS_SERVER_KEY:-}"
-    printf 'VLESS_ENC=%s\n' "${VLESS_ENC:-mlkem}"
+    printf 'VLESS_ENC=%s\n' "${VLESS_ENC:-none}"
     printf 'INBOUND_ID=%s\n' "${INBOUND_ID:-}"
     printf 'CLIENT_SUBID=%s\n' "${CLIENT_SUBID:-}"
     printf 'XUI_VERSION=%s\n' "${XUI_VERSION:-}"
@@ -106,6 +111,53 @@ ask_with_default() {
   else
     printf -v "$var" '%s' "$def"
   fi
+}
+
+ask_hidden() {
+  # ask_hidden <var-name> <prompt> — reads a secret hidden on a TTY.
+  # Keeps a preset value (env); on a non-TTY an unset value stays empty.
+  local var="$1" prompt="$2" cur ans
+  eval "cur=\${$var:-}"
+  if [ -n "$cur" ]; then return 0; fi
+  if [ -t 0 ]; then
+    read -r -s -p "$prompt" ans || ans=""
+    echo
+    printf -v "$var" '%s' "$ans"
+  fi
+}
+
+ask_port() {
+  # ask_port <var-name> <prompt> <default> — a TCP port number.
+  # Keeps a preset value (env/state) after validating digits + range;
+  # asks on a TTY (Enter keeps the default) and loops until valid;
+  # on a non-TTY uses the preset or the default.
+  local var="$1" prompt="$2" def="$3" cur ans
+  eval "cur=\${$var:-}"
+  if [ -n "$cur" ]; then
+    case "$cur" in *[!0-9]*|'') fail "$var must be a port number: $cur"; return 1 ;; esac
+    [ "$cur" -ge 1 ] && [ "$cur" -le 65535 ] || { fail "$var out of range: $cur"; return 1; }
+    return 0
+  fi
+  if [ -t 0 ]; then
+    while true; do
+      read -r -p "$prompt [$def]: " ans || ans=""
+      [ -z "$ans" ] && ans="$def"
+      case "$ans" in *[!0-9]*|'') warn "not a port number: $ans"; continue ;; esac
+      [ "$ans" -ge 1 ] && [ "$ans" -le 65535 ] || { warn "port out of range: $ans"; continue; }
+      printf -v "$var" '%s' "$ans"
+      return 0
+    done
+  fi
+  printf -v "$var" '%s' "$def"
+}
+
+clean_token() {
+  # clean_token <token> — strips a pasted "cloudflared tunnel run --token X"
+  # command down to the token itself.
+  local t="$1"
+  t=${t##*--token }
+  t=${t%% *}
+  printf '%s' "$t"
 }
 
 valid_hostname() {
@@ -268,29 +320,6 @@ installed_xui_version() {
 gen_uuid() { cat /proc/sys/kernel/random/uuid; }
 gen_subid() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16; echo; }
 
-find_xray_bin() {
-  # The xray binary name varies by 3x-ui version (xray vs xray-linux-amd64).
-  local b
-  for b in "$XUI_BIN_DIR/xray" "$XUI_BIN_DIR/xray-linux-amd64"; do
-    [ -x "$b" ] && { printf '%s\n' "$b"; return 0; }
-  done
-  b=$(ls "$XUI_BIN_DIR"/xray* 2>/dev/null | head -1)
-  [ -n "$b" ] && [ -x "$b" ] && { printf '%s\n' "$b"; return 0; }
-  return 1
-}
-
-vlessenc_keys() {
-  # Prints server decryption key, then client encryption key (one per line).
-  # xray vlessenc output holds two decryption lines and two encryption lines;
-  # the server key carries "600s", the client key carries "0rtt".
-  local out srv cli
-  XRAY_BIN=$(find_xray_bin) || return 1
-  out=$("$XRAY_BIN" vlessenc 2>/dev/null) || return 1
-  srv=$(printf '%s\n' "$out" | grep -i 'decryption' | grep '600s' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
-  cli=$(printf '%s\n' "$out" | grep -i 'encryption' | grep '0rtt' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
-  printf '%s\n%s\n' "$srv" "$cli"
-}
-
 # ---------------------------------------------------------------- panel API
 # 3x-ui 3.x login is JSON + CSRF, not the old form POST: mint a CSRF token
 # (GET /<base>/csrf-token, obj is the token string), then POST /<base>/login
@@ -367,13 +396,15 @@ panel_list_ok() {
 
 panel_detect() {
   # Reads panel creds from install-result.env, logs in, finds a working API.
+  # Always logs in fresh: a PANEL_API_BASE saved by an earlier run must
+  # never skip the login, or the add call would go out with no session.
   local base
+  PANEL_API_BASE=""
   [ -f "$XUI_RESULT" ] || { fail "no $XUI_RESULT — is 3x-ui installed?"; return 1; }
   # shellcheck disable=SC1090
   . "$XUI_RESULT"
   PANEL_USER=$XUI_USERNAME; PANEL_PASS=$XUI_PASSWORD
   PANEL_PORT=$XUI_PANEL_PORT; WEBPATH=$XUI_WEB_BASE_PATH
-  [ -n "$PANEL_API_BASE" ] && return 0
   for base in "$WEBPATH" "managepanel"; do
     if panel_login "$base" && panel_list_ok "$base"; then
       info "panel API found at /$PANEL_API_BASE"
@@ -396,40 +427,16 @@ panel_api_post() {
 build_inbound_payload() {
   # build_inbound_payload <out-file> — 3x-ui add-inbound body.
   # settings / streamSettings / sniffing must be JSON *strings*, not objects.
-  # XHTTP inbound: NO Vision flow (Xray rejects flow on XHTTP), mode stream-one
-  # (auto is buggy, xray-core #5635), ML-KEM VLESS encryption as the auth layer.
-  local out="$1" settings stream sniffing
-  settings=$(python3 -c 'import json,sys; print(json.dumps({"clients":[{"id":sys.argv[1],"flow":"","email":"main","limitIp":0,"totalGB":0,"expiryTime":0,"enable":True,"tgId":"","subId":sys.argv[2]}],"decryption":sys.argv[3],"fallbacks":[]}))' \
-    "$VLESS_UUID" "$CLIENT_SUBID" "$VLESS_SERVER_KEY")
-  stream=$(python3 -c 'import json,sys; print(json.dumps({"network":"xhttp","security":"none","xhttpSettings":{"path":sys.argv[1],"host":"","mode":"stream-one","headers":{},"noSSE":False,"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":8,"maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":0,"hMaxReusableSecs":0,"hKeepAlivePeriod":0}},"sockopt":{"acceptProxyProtocol":False,"tcpFastOpen":False}}))' \
-    "$VLESS_UUID-vx")
-  sniffing=$(python3 -c 'import json; print(json.dumps({"enabled":True,"destOverride":["http","tls","quic"],"metadataOnly":False}))')
-  python3 - "$out" "$settings" "$stream" "$sniffing" <<'PYEOF'
-import json, sys
-out, settings, stream, sniffing = sys.argv[1:5]
-body = {
-    "up": 0, "down": 0, "total": 0,
-    "remark": "filter3xui-xhttp",
-    "enable": True, "expiryTime": 0,
-    "listen": "127.0.0.1", "port": int(__import__("os").environ.get("XHTTP_PORT", "13088")),
-    "protocol": "vless",
-    "settings": settings,
-    "streamSettings": stream,
-    "sniffing": sniffing,
-    "allocate": json.dumps({"strategy": "always", "refresh": 5, "concurrency": 3}),
-}
-with open(out, "w") as f:
-    json.dump(body, f)
-PYEOF
-}
-
-build_plain_inbound_payload() {
-  # Same as build_inbound_payload but with decryption "none" (no ML-KEM).
-  # Fallback when `xray vlessenc` cannot produce keys on this host.
+  # PROVEN settings (phone-tested 2026-12-04, twice: the standalone v7
+  # test and the direct restore): plain VLESS (decryption "none", NO
+  # ML-KEM), XHTTP mode "packet-up", path "<uuid>-vx", host "", sniffing
+  # on. NO Vision flow (Xray rejects flow on XHTTP). mode "auto" is buggy
+  # (xray-core #5635), and "stream-one" was never the proven one — the
+  # panel-managed ML-KEM/stream-one inbound never connected on the phone.
   local out="$1" settings stream sniffing
   settings=$(python3 -c 'import json,sys; print(json.dumps({"clients":[{"id":sys.argv[1],"flow":"","email":"main","limitIp":0,"totalGB":0,"expiryTime":0,"enable":True,"tgId":"","subId":sys.argv[2]}],"decryption":"none","fallbacks":[]}))' \
     "$VLESS_UUID" "$CLIENT_SUBID")
-  stream=$(python3 -c 'import json,sys; print(json.dumps({"network":"xhttp","security":"none","xhttpSettings":{"path":sys.argv[1],"host":"","mode":"stream-one","headers":{},"noSSE":False,"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":8,"maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":0,"hKeepAlivePeriod":0}},"sockopt":{"acceptProxyProtocol":False,"tcpFastOpen":False}}))' \
+  stream=$(python3 -c 'import json,sys; print(json.dumps({"network":"xhttp","security":"none","xhttpSettings":{"path":sys.argv[1],"host":"","mode":"packet-up","headers":{},"noSSE":False,"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":8,"maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":0,"hMaxReusableSecs":0,"hKeepAlivePeriod":0}},"sockopt":{"acceptProxyProtocol":False,"tcpFastOpen":False}}))' \
     "$VLESS_UUID-vx")
   sniffing=$(python3 -c 'import json; print(json.dumps({"enabled":True,"destOverride":["http","tls","quic"],"metadataOnly":False}))')
   python3 - "$out" "$settings" "$stream" "$sniffing" <<'PYEOF'
@@ -451,6 +458,337 @@ with open(out, "w") as f:
 PYEOF
 }
 
+db_inbound_check() {
+  # db_inbound_check <inbound-id> — reads the stored inbound back from the
+  # panel DB and prints its decryption + mode. Returns 0 only when both
+  # match the proven settings (none / packet-up), so a panel that stored
+  # something else is visible immediately instead of on the phone.
+  local id="$1"
+  [ -f "$XUI_DB" ] || { warn "3x-ui DB not found — cannot verify the stored inbound"; return 1; }
+  local out dec mode
+  out=$(XUI_DB="$XUI_DB" FILTER3XUI_INBOUND_ID="$id" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+row = db.execute("SELECT settings, stream_settings FROM inbounds WHERE id=?", (os.environ["FILTER3XUI_INBOUND_ID"],)).fetchone()
+if not row:
+    raise SystemExit(1)
+s = json.loads(row[0]); t = json.loads(row[1])
+print(s.get("decryption", ""))
+print(t.get("xhttpSettings", {}).get("mode", ""))
+PYEOF
+) || { warn "inbound $id not found in the 3x-ui DB"; return 1; }
+  dec=$(printf '%s\n' "$out" | sed -n '1p')
+  mode=$(printf '%s\n' "$out" | sed -n '2p')
+  echo "stored inbound: decryption=$dec, mode=$mode"
+  [ "$dec" = "none" ] && [ "$mode" = "packet-up" ]
+}
+
+# ---------------------------------------------------------------- Cloudflare API
+# The installer talks to api.cloudflare.com directly (curl + Bearer token).
+# No helper binary is needed. The API token is typed at a hidden prompt (or
+# passed as CF_API_TOKEN), used once during install, and never stored,
+# printed or logged. CF_API_BASE is overridable for tests (local stub).
+CF_API_BASE="${CF_API_BASE:-https://api.cloudflare.com/client/v4}"
+CF_API_TOKEN="${CF_API_TOKEN:-}"
+
+cf_call() {
+  # cf_call <method> <path> [json-data] — prints the response body.
+  # Returns 0 only when the response has "success": true; on failure it
+  # prints the API error message to stderr. The token is passed to curl
+  # through a mode-600 config file, never on the command line.
+  local method="$1" path="$2" data="${3:-}" body ok errs cfg
+  cfg=$(mktemp) || return 1
+  chmod 600 "$cfg"
+  printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" > "$cfg"
+  if [ -n "$data" ]; then
+    body=$(curl -sS --max-time 30 -K "$cfg" -H 'Content-Type: application/json' -X "$method" --data "$data" "$CF_API_BASE$path" 2>/dev/null) || { rm -f "$cfg"; fail "Cloudflare API request failed (network): $method $path"; return 1; }
+  else
+    body=$(curl -sS --max-time 30 -K "$cfg" -X "$method" "$CF_API_BASE$path" 2>/dev/null) || { rm -f "$cfg"; fail "Cloudflare API request failed (network): $method $path"; return 1; }
+  fi
+  rm -f "$cfg"
+  [ -n "$body" ] || { fail "Cloudflare API returned an empty response: $method $path"; return 1; }
+  ok=$(printf '%s' "$body" | python3 -c 'import json,sys
+try:
+    print(1 if json.load(sys.stdin).get("success") else 0)
+except Exception:
+    print(0)
+' 2>/dev/null)
+  if [ "$ok" != "1" ]; then
+    errs=$(printf '%s' "$body" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    print("; ".join(str(e.get("message", "")) for e in d.get("errors", []) if e.get("message")))
+except Exception:
+    pass
+' 2>/dev/null)
+    fail "Cloudflare API error ($method $path): ${errs:-unknown error}"
+    return 1
+  fi
+  printf '%s' "$body"
+}
+
+cf_validate_token() {
+  # Validates the API token by listing zones; prints the account name.
+  local body acc
+  body=$(cf_call GET "/zones?per_page=1") || return 1
+  acc=$(printf '%s' "$body" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin); r = d.get("result", [])
+    print(r[0].get("account", {}).get("name", "") if r else "")
+except Exception:
+    pass
+' 2>/dev/null)
+  if [ -n "$acc" ]; then info "Cloudflare account: $acc"; else info "Cloudflare API token is valid"; fi
+}
+
+cf_find_zone() {
+  # cf_find_zone <hostname> — prints "<zone-id>\t<zone-name>\t<account-id>\t<account-name>"
+  # for the longest zone name that is a suffix of the hostname. Prints
+  # nothing and returns 1 when no zone on this account matches.
+  local host="$1" body
+  body=$(cf_call GET "/zones?per_page=100") || return 1
+  CF_HOST="$host" python3 -c '
+import json, os, sys
+host = os.environ["CF_HOST"]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    raise SystemExit(1)
+best = None
+for z in d.get("result", []) or []:
+    name = z.get("name", "")
+    if not name:
+        continue
+    if host == name or host.endswith("." + name):
+        if best is None or len(name) > len(best[0]):
+            acc = z.get("account", {}) or {}
+            best = (name, z.get("id", ""), acc.get("id", ""), acc.get("name", ""))
+if best is None:
+    raise SystemExit(1)
+print("%s\t%s\t%s\t%s" % (best[1], best[0], best[2], best[3]))
+' <<< "$body" 2>/dev/null
+}
+
+build_tunnel_config_json() {
+  # build_tunnel_config_json <xhttp-host> <xhttp-port> <panel-host> <panel-port>
+  # Prints the full PUT body for the tunnel config: both hostnames plus the
+  # http_status:404 catch-all. The ingress PUT replaces the WHOLE config,
+  # so the list must always be complete.
+  python3 -c 'import json,sys
+xh, xp, ph, pp = sys.argv[1:5]
+cfg = {"config": {"ingress": [
+    {"hostname": xh, "service": "http://127.0.0.1:%s" % xp},
+    {"hostname": ph, "service": "http://127.0.0.1:%s" % pp},
+    {"service": "http_status:404"},
+], "warp-routing": {"enabled": False}}}
+print(json.dumps(cfg))
+' "$1" "$2" "$3" "$4"
+}
+
+dns_record_json() {
+  # dns_record_json <name> <target> — prints the proxied CNAME record body.
+  python3 -c 'import json,sys; print(json.dumps({"type": "CNAME", "name": sys.argv[1], "content": sys.argv[2], "proxied": True, "ttl": 1}))' "$1" "$2"
+}
+
+cf_create_tunnel() {
+  # cf_create_tunnel <account-id> <name> — prints the new tunnel id.
+  local account="$1" name="$2" body
+  body=$(cf_call POST "/accounts/$account/cfd_tunnel" "$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "config_src": "cloudflare"}))' "$name")") || return 1
+  printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["id"])'
+}
+
+cf_tunnel_exists() {
+  # cf_tunnel_exists <account-id> <tunnel-id> — true when the tunnel exists.
+  cf_call GET "/accounts/$1/cfd_tunnel/$2" >/dev/null
+}
+
+cf_set_ingress() {
+  # cf_set_ingress <account-id> <tunnel-id> <xhttp-host> <xhttp-port> <panel-host> <panel-port>
+  local account="$1" tunnel="$2"
+  cf_call PUT "/accounts/$account/cfd_tunnel/$tunnel/configurations" \
+    "$(build_tunnel_config_json "$3" "$4" "$5" "$6")" >/dev/null
+}
+
+cf_tunnel_token() {
+  # cf_tunnel_token <account-id> <tunnel-id> — prints the run token.
+  # Callers must never echo it; write it straight to tunnel-token.env.
+  local account="$1" tunnel="$2" body
+  body=$(cf_call GET "/accounts/$account/cfd_tunnel/$tunnel/token") || return 1
+  printf '%s' "$body" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+r = d.get("result", "")
+print(r if isinstance(r, str) else r.get("token", ""))
+' 2>/dev/null
+}
+
+cf_ensure_dns() {
+  # cf_ensure_dns <zone-id> <name> <tunnel-id> — create or update the
+  # proxied CNAME <name> -> <tunnel-id>.cfargotunnel.com. Idempotent:
+  # an existing record pointing at this tunnel is left alone.
+  local zone="$1" name="$2" tunnel="$3" target="$3.cfargotunnel.com" body existing cur
+  body=$(cf_call GET "/zones/$zone/dns_records?type=CNAME&name=$name&per_page=5") || return 1
+  existing=$(printf '%s' "$body" | python3 -c 'import json,sys
+r = json.load(sys.stdin).get("result", [])
+print(r[0].get("id", "") if r else "")
+' 2>/dev/null)
+  if [ -n "$existing" ]; then
+    cur=$(printf '%s' "$body" | python3 -c 'import json,sys
+r = json.load(sys.stdin).get("result", [])
+print(r[0].get("content", "") if r else "")
+' 2>/dev/null)
+    if [ "$cur" = "$target" ]; then info "DNS $name already points at this tunnel"; return 0; fi
+    cf_call PUT "/zones/$zone/dns_records/$existing" \
+      "$(dns_record_json "$name" "$target")" >/dev/null || return 1
+    info "DNS $name updated -> $target"
+  else
+    cf_call POST "/zones/$zone/dns_records" \
+      "$(dns_record_json "$name" "$target")" >/dev/null || return 1
+    info "DNS $name created -> $target"
+  fi
+}
+
+save_tunnel_token() {
+  # save_tunnel_token <token> — writes tunnel-token.env mode 600.
+  # The token is never printed.
+  local token="$1"
+  mkdir -p "$D"
+  printf 'FILTER3XUI_TUNNEL_TOKEN=%s\n' "$token" > "$D/tunnel-token.env"
+  chmod 600 "$D/tunnel-token.env"
+}
+
+cf_setup_all() {
+  # Creates (or reuses, on a re-run) the tunnel, sets the full ingress,
+  # fetches the run token and creates both DNS records. Needs CF_API_TOKEN,
+  # TUNNEL_HOST, PANEL_HOST, TUNNEL_NAME, XHTTP_PORT, PANEL_PORT. Sets
+  # TUNNEL_ID. Returns 1 on any failure (the caller falls back to the
+  # dashboard path instead of blocking the panel install).
+  local zone_info zone_id zone_name account_id account_name
+  local panel_zone_id panel_zone_name pinfo
+  zone_info=$(cf_find_zone "$TUNNEL_HOST") || { fail "no zone on this Cloudflare account matches $TUNNEL_HOST — the domain must be on the account the API token belongs to"; return 1; }
+  IFS=$'\t' read -r zone_id zone_name account_id account_name <<< "$zone_info"
+  info "zone: $zone_name (account: ${account_name:-$account_id})"
+  case "$PANEL_HOST" in
+    "$zone_name"|*".$zone_name") panel_zone_id="$zone_id"; panel_zone_name="$zone_name" ;;
+    *)
+      pinfo=$(cf_find_zone "$PANEL_HOST") || { fail "no zone on this Cloudflare account matches $PANEL_HOST"; return 1; }
+      IFS=$'\t' read -r panel_zone_id panel_zone_name _ _ <<< "$pinfo"
+      ;;
+  esac
+  if [ -n "${TUNNEL_ID:-}" ] && cf_tunnel_exists "$account_id" "$TUNNEL_ID"; then
+    info "reusing existing tunnel $TUNNEL_NAME ($TUNNEL_ID)"
+  else
+    TUNNEL_ID=$(cf_create_tunnel "$account_id" "$TUNNEL_NAME") || { fail "could not create tunnel $TUNNEL_NAME (does a tunnel with this name already exist? pick another name with TUNNEL_NAME)"; return 1; }
+    info "tunnel created: $TUNNEL_NAME ($TUNNEL_ID)"
+  fi
+  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" || return 1
+  info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
+  local run_token
+  run_token=$(cf_tunnel_token "$account_id" "$TUNNEL_ID") || return 1
+  [ -n "$run_token" ] || { fail "Cloudflare returned an empty tunnel run token"; return 1; }
+  save_tunnel_token "$run_token"
+  unset run_token
+  cf_ensure_dns "$zone_id" "$TUNNEL_HOST" "$TUNNEL_ID" || return 1
+  cf_ensure_dns "$panel_zone_id" "$PANEL_HOST" "$TUNNEL_ID" || return 1
+  return 0
+}
+
+# ---------------------------------------------------------------- summary
+panel_base_path() {
+  # Prints the web base path from install-result.env, without slashes.
+  local base=""
+  if [ -f "$XUI_RESULT" ]; then
+    # shellcheck disable=SC1090
+    . "$XUI_RESULT"
+    base=${XUI_WEB_BASE_PATH:-}
+  fi
+  base=${base#/}; base=${base%/}
+  printf '%s' "$base"
+}
+
+panel_creds() {
+  # panel_creds — prints "<username>\t<password>" from install-result.env.
+  local u="" p=""
+  if [ -f "$XUI_RESULT" ]; then
+    # shellcheck disable=SC1090
+    . "$XUI_RESULT"
+    u=${XUI_USERNAME:-}; p=${XUI_PASSWORD:-}
+  fi
+  printf '%s\t%s' "$u" "$p"
+}
+
+tunnel_is_up() {
+  # True when a tunnel token exists and the tunnel service is running.
+  [ -f "$D/tunnel-token.env" ] && systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null
+}
+
+print_summary() {
+  # The deliverable: panel URL + login, and the client config link.
+  # The panel URL goes through the tunnel (https) when the tunnel is up,
+  # otherwise it is the direct http address on the server IP.
+  load_state
+  local base user pass url
+  base=$(panel_base_path)
+  IFS=$'\t' read -r user pass <<< "$(panel_creds)"
+  if [ -n "${PANEL_HOST:-}" ] && tunnel_is_up; then
+    url="https://$PANEL_HOST/$base/"
+  else
+    url="http://<server-ip>:${PANEL_PORT:-2053}/$base/"
+  fi
+  echo
+  echo "=================================================="
+  echo " filter3xui is ready"
+  echo "--------------------------------------------------"
+  echo " Panel:    $url"
+  echo " Username: ${user:-?}"
+  echo " Password: ${pass:-?}"
+  echo "--------------------------------------------------"
+  if [ -n "${VLESS_UUID:-}" ] && [ -n "${TUNNEL_HOST:-}" ]; then
+    echo " Config:"
+    echo " $(client_link main)"
+  else
+    echo " Config:   (not ready — run install first)"
+  fi
+  if [ -n "${PANEL_HOST:-}" ] && ! tunnel_is_up; then
+    echo " Tunnel:   not connected — run: sudo filter3xui tunnel-setup"
+  fi
+  echo "=================================================="
+}
+
+start_tunnel_service() {
+  # Writes the tunnel systemd unit from ~/filter3xui/tunnel-token.env and
+  # starts it; waits until the tunnel registers with Cloudflare.
+  [ -f "$D/tunnel-token.env" ] || { fail "no tunnel token — run: sudo filter3xui tunnel-setup"; return 1; }
+  [ -x "$CLOUDFLARED_BIN" ] || { fail "cloudflared not found — run: sudo filter3xui install"; return 1; }
+  cat > "$TUNNEL_UNIT" <<EOF
+[Unit]
+Description=filter3xui Cloudflare tunnel ($TUNNEL_NAME)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=$D/tunnel-token.env
+ExecStart=/bin/sh -c 'exec $CLOUDFLARED_BIN tunnel --no-autoupdate --protocol quic run --token "\$FILTER3XUI_TUNNEL_TOKEN"'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now filter3xui-tunnel.service || systemctl restart filter3xui-tunnel.service
+  local ok=""
+  for _ in $(seq 1 15); do
+    sleep 2
+    if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then ok="yes"; break; fi
+  done
+  if [ -n "$ok" ]; then
+    info "tunnel connected: $TUNNEL_HOST -> 127.0.0.1:${XHTTP_PORT:-13088}"
+  else
+    warn "tunnel has not registered yet — check: journalctl -u filter3xui-tunnel.service -n 30"
+    return 1
+  fi
+}
 # ---------------------------------------------------------------- commands
 print_banner() {
   echo "  ___________________________"
@@ -479,14 +817,55 @@ cmd_install() {
   mkdir -p "$D" "$BACKUP_DIR"
   chmod 700 "$D"
 
-  # --- ports: 3x-ui panel 2053, XHTTP first free 13088+. The subscription
-  # port must ALSO be free: x-ui exits entirely when its sub server cannot
-  # bind, so a clash kills the whole panel (proven 2026-12-04: s-ui holds
-  # 2096 on a shared server). Pick the first free port in 2097-2120; on
-  # a re-run, keep the port already stored in the 3x-ui DB.
-  PANEL_PORT=${PANEL_PORT:-2053}
-  XHTTP_PORT=${XHTTP_PORT:-$(first_free_port 13088 13099 || echo "")}
-  [ -n "$XHTTP_PORT" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
+  # --- 1. Cloudflare API token. Hidden prompt (or CF_API_TOKEN in the
+  # environment). The token is used once, to create the tunnel + DNS, and
+  # is never stored, printed or logged. Empty means: no API — the
+  # dashboard path in step 4 instead.
+  if [ -z "${CF_API_TOKEN:-}" ]; then
+    echo "Cloudflare API token — the installer uses it once to create the"
+    echo "named tunnel and both DNS records for you, then forgets it."
+    echo "Create one at https://dash.cloudflare.com/profile/api-tokens"
+    echo "  -> Create Token -> Custom token, with these permissions:"
+    echo "     Zone | Zone Settings | Read"
+    echo "     Zone | DNS           | Edit"
+    echo "     Account | Cloudflare Tunnel | Edit"
+    echo "  Zone Resources: Include - All zones (or the zone of your domain)."
+    echo "Leave it empty if you do not have one: the tunnel can be created"
+    echo "in the dashboard instead (the installer will ask for its run token)."
+    ask_hidden CF_API_TOKEN "Cloudflare API token (hidden, empty to skip): "
+  fi
+  CF_MODE="none"
+  [ -n "${CF_API_TOKEN:-}" ] && CF_MODE="api"
+
+  # --- 2. Names. The XHTTP hostname is required input (no example
+  # default — this repo is public). The tunnel name has a generic
+  # default; the panel hostname defaults to panel.<xhttp-host>.
+  require_tunnel_host || return 1
+  ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
+  while ! valid_tunnel_name "$TUNNEL_NAME"; do
+    warn "tunnel name must be letters, digits, - or _: $TUNNEL_NAME"
+    TUNNEL_NAME=""
+    ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
+  done
+  ask_with_default PANEL_HOST "Panel hostname" "panel.$TUNNEL_HOST"
+  while ! valid_hostname "$PANEL_HOST"; do
+    warn "not a valid hostname: $PANEL_HOST"
+    PANEL_HOST=""
+    ask_with_default PANEL_HOST "Panel hostname" "panel.$TUNNEL_HOST"
+  done
+  info "hostname: $TUNNEL_HOST — panel: $PANEL_HOST — tunnel: $TUNNEL_NAME"
+
+  # --- 3. Ports: 3x-ui panel 2053, XHTTP first free 13088+. The
+  # subscription port must ALSO be free: x-ui exits entirely when its sub
+  # server cannot bind, so a clash kills the whole panel (proven
+  # 2026-12-04: s-ui holds 2096 on a shared server). Pick the first free
+  # port in 2097-2120; on a re-run, keep the port already stored in the
+  # 3x-ui DB.
+  local xhttp_default
+  ask_port PANEL_PORT "Panel port" "2053" || return 1
+  xhttp_default=$(first_free_port 13088 13099 || echo "")
+  [ -n "$xhttp_default" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
+  ask_port XHTTP_PORT "XHTTP port" "$xhttp_default" || return 1
   require_port_free "$PANEL_PORT" "3x-ui panel" || return 1
   SUB_PORT=${SUB_PORT:-$(db_sub_port)}
   if [ -n "$SUB_PORT" ] && port_free "$SUB_PORT"; then
@@ -499,18 +878,43 @@ cmd_install() {
   fi
   require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
 
-  # --- names: the hostname is required input (no example default — this
-  # repo is public). The tunnel name has a generic default.
-  require_tunnel_host || return 1
-  ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
-  while ! valid_tunnel_name "$TUNNEL_NAME"; do
-    warn "tunnel name must be letters, digits, - or _: $TUNNEL_NAME"
-    TUNNEL_NAME=""
-    ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
-  done
-  info "hostname: $TUNNEL_HOST — tunnel: $TUNNEL_NAME"
+  # --- 4. Cloudflare: create the tunnel + ingress + DNS by API, or fall
+  # back to the dashboard run token, or to panel-only. The panel install
+  # below never blocks on the tunnel.
+  if [ "$CF_MODE" = "api" ]; then
+    if cf_validate_token && cf_setup_all; then
+      info "Cloudflare tunnel + DNS ready"
+    else
+      warn "Cloudflare API setup failed — continuing with the panel only"
+      warn "create the tunnel in the dashboard and run: sudo filter3xui tunnel-setup"
+      CF_MODE="none"
+    fi
+    unset CF_API_TOKEN
+  fi
+  if [ "$CF_MODE" = "none" ]; then
+    echo
+    echo "Dashboard tunnel (no API token):"
+    echo "  Zero Trust -> Networks -> Tunnels -> Create -> Cloudflared"
+    echo "  Name: $TUNNEL_NAME"
+    echo "  Public hostnames:"
+    echo "    $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
+    echo "    $PANEL_HOST -> http://127.0.0.1:$PANEL_PORT"
+    echo "  (DNS is created automatically with the public hostname.)"
+    local run_token
+    ask_hidden run_token "Tunnel run token from the dashboard (hidden, empty to skip the tunnel for now): "
+    run_token=$(clean_token "$run_token")
+    if [ -n "$run_token" ]; then
+      save_tunnel_token "$run_token"
+      CF_MODE="manual"
+      info "tunnel run token saved (mode 600)"
+    else
+      info "no tunnel token — installing the panel only; run 'sudo filter3xui tunnel-setup' later"
+    fi
+    unset run_token
+  fi
+  save_state
 
-  # --- install 3x-ui (non-interactive, pinned version). Re-running keeps
+  # --- 5. Install 3x-ui (non-interactive, pinned version). Re-running keeps
   # the existing DB, but an upstream re-install regenerates the DB password
   # without rewriting install-result.env — reset_panel_credentials below
   # forces the DB back to the file's values. Never touches ~/sui-vpn or sui-panel.
@@ -531,37 +935,26 @@ cmd_install() {
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
   wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
 
-  # --- self-install the filter3xui command.
+  # --- 6. Self-install the filter3xui command.
   local src
   src=$(readlink -f "$0")
   if [ "$src" != "/usr/local/bin/filter3xui" ]; then
     cp "$src" /usr/local/bin/filter3xui && chmod 755 /usr/local/bin/filter3xui
   fi
 
-  # --- VLESS identity + ML-KEM keys for the XHTTP inbound.
+  # --- 7. VLESS identity for the XHTTP inbound. Plain VLESS only (see
+  # build_inbound_payload): the phone-proven config has no ML-KEM.
   VLESS_UUID=${VLESS_UUID:-$(gen_uuid)}
   CLIENT_SUBID=${CLIENT_SUBID:-$(gen_subid)}
-  local keys srv cli
-  keys=$(vlessenc_keys || true)
-  srv=$(printf '%s\n' "$keys" | sed -n '1p')
-  cli=$(printf '%s\n' "$keys" | sed -n '2p')
-  if [ -n "$srv" ] && [ -n "$cli" ]; then
-    VLESS_SERVER_KEY="$srv"; VLESS_ENKEY="$cli"; VLESS_ENC="mlkem"
-    info "ML-KEM VLESS encryption keys generated"
-  else
-    VLESS_SERVER_KEY="none"; VLESS_ENKEY="none"; VLESS_ENC="none"
-    warn "xray vlessenc produced no keys on this host — inbound will use plain VLESS (decryption none)"
-  fi
+  VLESS_ENC="none"; VLESS_ENKEY="none"
+  XHTTP_MODE="packet-up"
   save_state
 
-  # --- create the XHTTP inbound through the panel API.
+  # --- 8. Create the XHTTP inbound through the panel API, then read the
+  # stored inbound back from the DB and print what the panel kept.
   export XHTTP_PORT
   local payload="$D/.inbound.json" resp inbound_id
-  if [ "$VLESS_ENC" = "mlkem" ]; then
-    build_inbound_payload "$payload"
-  else
-    build_plain_inbound_payload "$payload"
-  fi
+  build_inbound_payload "$payload"
   python3 -m json.tool "$payload" >/dev/null || { fail "inbound payload is not valid JSON"; return 1; }
   if panel_detect; then
     resp=$(panel_api_post "add" "$payload")
@@ -569,6 +962,9 @@ cmd_install() {
       inbound_id=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("obj",{}).get("id",""))' 2>/dev/null)
       INBOUND_ID="$inbound_id"; save_state
       info "XHTTP inbound created (id ${inbound_id:-unknown}, port $XHTTP_PORT)"
+      if [ -n "$inbound_id" ]; then
+        db_inbound_check "$inbound_id" || warn "the panel stored different settings than requested — see TROUBLESHOOTING"
+      fi
     else
       warn "panel API did not create the inbound: ${resp:-no response}"
       warn "create it by hand in the panel (exact values are in README-fa.md, section XHTTP)"
@@ -578,23 +974,23 @@ cmd_install() {
   fi
   rm -f "$COOKIE_JAR" "$D/.login.out" "$payload"
 
-  # --- cloudflared (tunnel binary only; the tunnel itself is set up
-  # separately by `filter3xui tunnel-setup` after the dashboard steps).
+  # --- 9. cloudflared (tunnel binary only) + start the tunnel when a run
+  # token is available (API path or dashboard path).
   if [ ! -x "$CLOUDFLARED_BIN" ]; then
     info "downloading cloudflared"
     curl -fsSL -o "$CLOUDFLARED_BIN" \
       https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
       && chmod +x "$CLOUDFLARED_BIN" || warn "cloudflared download failed — install it and re-run tunnel-setup"
   fi
+  if [ "$CF_MODE" = "api" ] || [ "$CF_MODE" = "manual" ]; then
+    start_tunnel_service || warn "tunnel did not come up — run: sudo filter3xui tunnel-setup"
+  else
+    echo "  Tunnel not set up yet. When the tunnel exists, run:"
+    echo "    sudo filter3xui tunnel-setup"
+  fi
 
-  echo
-  info "install done. Next steps:"
-  echo "  1. Create the named tunnel in the Cloudflare dashboard (or ask Muse to create it by API):"
-  echo "     Zero Trust -> Networks -> Tunnels -> Create -> Cloudflared -> name: ${TUNNEL_NAME:-filter3xui}"
-  echo "     Public hostname: $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
-  echo "  2. Run: sudo filter3xui tunnel-setup   (paste the tunnel run token at the hidden prompt)"
-  echo "  3. Add clients in the 3x-ui panel, or run: sudo filter3xui show"
-  cmd_show
+  # --- 10. The deliverable.
+  print_summary
 }
 
 cmd_tunnel_setup() {
@@ -608,68 +1004,40 @@ cmd_tunnel_setup() {
   echo "It is typed hidden and stored mode 600; it never leaves this server."
   local token
   read -r -s -p "Tunnel token: " token; echo
-  token=${token##*--token }
-  token=${token%% *}
+  token=$(clean_token "$token")
   if [ "${#token}" -lt 100 ]; then
     fail "token looks too short — paste the long code after the word 'token' in the dashboard command"
     return 1
   fi
-  printf 'FILTER3XUI_TUNNEL_TOKEN=%s\n' "$token" > "$D/tunnel-token.env"
-  chmod 600 "$D/tunnel-token.env"
+  save_tunnel_token "$token"
   unset token
   save_state
-  cat > "$TUNNEL_UNIT" <<EOF
-[Unit]
-Description=filter3xui Cloudflare tunnel ($TUNNEL_NAME)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-EnvironmentFile=$D/tunnel-token.env
-ExecStart=/bin/sh -c 'exec $CLOUDFLARED_BIN tunnel --no-autoupdate --protocol quic run --token "\$FILTER3XUI_TUNNEL_TOKEN"'
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable --now filter3xui-tunnel.service || systemctl restart filter3xui-tunnel.service
-  local ok=""
-  for _ in $(seq 1 15); do
-    sleep 2
-    if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then ok="yes"; break; fi
-  done
-  if [ -n "$ok" ]; then
-    info "tunnel connected: $TUNNEL_HOST -> 127.0.0.1:${XHTTP_PORT:-13088}"
-  else
-    warn "tunnel has not registered yet — check: journalctl -u filter3xui-tunnel.service -n 30"
-  fi
+  start_tunnel_service
 }
 
 client_link() {
   # client_link <name> — prints the VLESS share link for the inbound.
-  local name="${1:-main}"
-  if [ "${VLESS_ENC:-mlkem}" = "mlkem" ] && [ -n "${VLESS_ENKEY:-}" ]; then
-    printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
-      "$VLESS_UUID" "$TUNNEL_HOST" "$VLESS_ENKEY" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$name"
+  # Mode comes from state (XHTTP_MODE); installs without it were
+  # stream-one. Plain VLESS carries no encryption param (exactly the
+  # phone-proven link); ML-KEM installs (v0.1.x) keep encryption=<enkey>.
+  local name="${1:-main}" mode="${XHTTP_MODE:-stream-one}"
+  if [ "${VLESS_ENC:-none}" = "mlkem" ] && [ -n "${VLESS_ENKEY:-}" ]; then
+    printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
+      "$VLESS_UUID" "$TUNNEL_HOST" "$VLESS_ENKEY" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$mode" "$name"
   else
-    printf 'vless://%s@%s:443?encryption=none&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
-      "$VLESS_UUID" "$TUNNEL_HOST" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$name"
+    printf 'vless://%s@%s:443?type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
+      "$VLESS_UUID" "$TUNNEL_HOST" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$mode" "$name"
   fi
 }
 
 cmd_show() {
   load_state
   print_banner
-  echo "Panel:    http://<server-ip>:${PANEL_PORT:-2053}/${WEBPATH:-?}  (login: sudo cat $XUI_RESULT)"
-  echo "Sub port: ${SUB_PORT:-2096}  (the installer picks a free one; s-ui already holds 2096 on a shared server)"
-  echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?})"
-  echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
+  print_summary
   echo
-  echo "Client link (add a client named 'main' in the panel first, or use this UUID):"
-  if [ -n "${VLESS_UUID:-}" ] && [ -n "${TUNNEL_HOST:-}" ]; then client_link main; echo; else echo "  (run install first)"; fi
+  echo "Sub port: ${SUB_PORT:-?}  (the installer picks a free one; s-ui already holds 2096 on a shared server)"
+  echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?}, mode ${XHTTP_MODE:-?})"
+  echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
   echo "Clients use v2rayNG or Hiddify. XHTTP does NOT work in SFA/sing-box."
 }
@@ -778,10 +1146,14 @@ cmd_help() {
   print_banner
   cat <<'EOF'
 Usage: filter3xui <command>
-  install        Install 3x-ui + XHTTP inbound + cloudflared (beside filtersui)
-  tunnel-setup   Save the tunnel run token and start the Cloudflare tunnel
+  install        Full install: asks for a Cloudflare API token and the
+                 hostnames, creates the tunnel + DNS by API, installs
+                 3x-ui + the XHTTP inbound, starts the tunnel, and prints
+                 the panel login + client link. Without an API token it
+                 falls back to a dashboard tunnel token, or panel-only.
+  tunnel-setup   Save a dashboard tunnel run token and start the tunnel
   status         Health checks: panel, XHTTP inbound, tunnel
-  show           Panel URL, ports, tunnel hostname, client link
+  show           Panel URL + login, ports, tunnel hostname, client link
   backup         Back up the 3x-ui DB + state to the server
   restore        Restore a backup (lists on-server backups by number)
   update-3xui    Update 3x-ui (says "already latest" and stops when it is)

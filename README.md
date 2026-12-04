@@ -9,6 +9,13 @@ phone ──▶ vpn.example.com ──▶ Cloudflare ──▶ named tunnel ─�
       ──▶ 3x-ui XHTTP inbound (127.0.0.1:13088) ──▶ internet
 ```
 
+One script does the whole journey: it asks for a Cloudflare API token
+and the public hostnames, creates the named tunnel and both DNS records
+by API, installs 3x-ui, creates the XHTTP inbound, starts cloudflared,
+and prints the panel URL with username/password plus the client config
+link. No information is assumed — everything the installer needs is
+asked for, or fetched from the API, during the run.
+
 ## Why 3x-ui and not s-ui?
 
 s-ui runs on sing-box, and sing-box has no XHTTP in any version. 3x-ui
@@ -24,20 +31,82 @@ curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz 
 cd filter3xui-main && sudo bash install.sh install
 ```
 
-Then `sudo filter3xui` opens the numbered menu. At install time the
-installer asks for the public hostname (required — no default; type your
-own domain, e.g. `vpn.example.com`) and the tunnel name (default
-`filter3xui`; pressing Enter keeps it). A non-TTY run needs TUNNEL_HOST
-set in the environment and never asks.
+Then `sudo filter3xui` opens the numbered menu. The installer asks, in
+order:
 
-## Tunnel setup
+1. **Cloudflare API token** (hidden prompt). It is used once to create
+   the tunnel + DNS and is never stored, printed or logged. Create it at
+   https://dash.cloudflare.com/profile/api-tokens → Create Token →
+   Custom token, with these permissions:
+   - Zone | Zone Settings | Read
+   - Zone | DNS | Edit
+   - Account | Cloudflare Tunnel | Edit
+   - Zone Resources: Include — All zones (or the zone of your domain).
 
-1. Cloudflare dashboard: Zero Trust → Networks → Tunnels → Create →
-   Cloudflared → name: `filter3xui`.
-2. Add a Public Hostname: `vpn.example.com` → `http://127.0.0.1:13088`
-   (the port the installer printed). DNS is created automatically.
-3. On the server: `sudo filter3xui tunnel-setup` and type the tunnel run
-   token at the hidden prompt. It is stored mode 600 and never printed.
+   The installer validates the token live (zones list) and shows the
+   Cloudflare account name. Leave it empty to skip the API path (see
+   below).
+2. **XHTTP hostname** (required — no default; type your own domain,
+   e.g. `vpn.example.com`).
+3. **Tunnel name** (default `filter3xui`; pressing Enter keeps it).
+4. **Panel hostname** (default `panel.<xhttp-hostname>`, e.g.
+   `panel.vpn.example.com`).
+5. **Panel port** (default 2053) and **XHTTP port** (default: first
+   free port in 13088–13099).
+
+Everything else is generated: the VLESS UUID, the panel credentials
+(upstream installer), the subscription port (a free one — see below).
+
+Non-interactive runs use environment variables instead of prompts:
+`CF_API_TOKEN`, `TUNNEL_HOST`, `TUNNEL_NAME`, `PANEL_HOST`,
+`PANEL_PORT`, `XHTTP_PORT`. A run without `TUNNEL_HOST` fails; a run
+without `CF_API_TOKEN` installs panel-only (see below).
+
+## What the installer does with the API token
+
+- Lists zones and matches the longest zone that is a suffix of your
+  hostname (the domain must be on the account the token belongs to).
+- Creates the named tunnel (or reuses the one already in state on a
+  re-run) and sets its ingress in one PUT — the ingress PUT replaces
+  the whole config, so the list is always complete:
+  `<xhttp-host>` → `http://127.0.0.1:<xhttp-port>`,
+  `<panel-host>` → `http://127.0.0.1:<panel-port>`,
+  plus an `http_status:404` catch-all.
+- Fetches the tunnel run token from the API and writes it to
+  `~/filter3xui/tunnel-token.env` (mode 600) without ever printing it.
+- Creates (or updates) both proxied DNS CNAMEs pointing at
+  `<tunnel-id>.cfargotunnel.com`.
+
+## No API token? Two fallbacks, in order
+
+1. **Dashboard tunnel run token.** The installer prints the exact
+   dashboard steps (tunnel name, both hostnames and services) and
+   asks for the run token at a hidden prompt. You create the tunnel +
+   DNS in the dashboard yourself; the installer then starts
+   cloudflared for you.
+2. **Panel only.** Leave the run-token prompt empty: the panel and the
+   inbound are installed, and the final summary tells you to run
+   `sudo filter3xui tunnel-setup` later. The panel install never
+   blocks on the tunnel.
+
+## What you get at the end
+
+```
+==================================================
+ filter3xui is ready
+--------------------------------------------------
+ Panel:    https://panel.vpn.example.com/RoIzEiZWm30dSgvKY2/
+ Username: G1VMeZfxwK
+ Password: <from /etc/x-ui/install-result.env>
+--------------------------------------------------
+ Config:
+ vless://<uuid>@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=<uuid>-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main
+==================================================
+```
+
+`sudo filter3xui show` prints the same summary again. The panel URL
+goes through the tunnel (https) when the tunnel is up; otherwise it
+prints the direct `http://<server-ip>:<panel-port>/` address.
 
 ## Clients
 
@@ -46,20 +115,33 @@ panel (Inbounds → +). Client apps: **v2rayNG or Hiddify**. XHTTP does NOT
 work in SFA/sing-box. The 3x-ui subscription serves Xray JSON, not
 sing-box JSON.
 
-## Two XHTTP facts that matter
+## Three XHTTP facts that matter
 
+- **Plain VLESS, no ML-KEM.** The inbound uses `decryption: "none"`.
+- **mode is packet-up, not auto and not stream-one.** `auto` has
+  confirmed bugs (xray-core #5635) and silently falls back to
+  packet-up.
 - **No Vision flow on XHTTP.** Xray rejects flow on XHTTP (error -1;
-  3x-ui #4897). Auth/encryption is the VLESS ML-KEM layer (`xray
-  vlessenc`), not Vision.
-- **mode is stream-one, not auto.** `auto` has confirmed bugs
-  (xray-core #5635) and silently falls back to packet-up.
+  3x-ui #4897).
+
+Why plain + packet-up, and why not ML-KEM/stream-one: those exact
+settings were phone-tested twice on 2026-12-04 (a standalone Xray test
+and a direct restore, both working), while the panel-managed
+ML-KEM/stream-one inbound never connected on the phone — and neither
+did the panel-managed plain/packet-up inbound, for a reason that was
+never identified. So the installer uses the proven settings, and after
+creating the inbound it reads the stored inbound back from the panel
+database and prints its decryption + mode, so a mismatch is visible
+immediately instead of on the phone.
 
 ## Coexistence with filtersui (s-ui)
 
-Separate panel port (2053), subscription port (2096), XHTTP port
+Separate panel port (2053), panel hostname, subscription port (a free
+one in 2097–2120 — s-ui already holds 2096 on a shared server, and x-ui
+exits entirely when its subscription server cannot bind), XHTTP port
 (13088+), services (`x-ui` + `filter3xui-tunnel`), directories
 (`/usr/local/x-ui`, `/etc/x-ui`, `~/filter3xui`), database
-(`/etc/x-ui/x-ui.db`), and its own Cloudflare tunnel + DNS record.
+(`/etc/x-ui/x-ui.db`), and its own Cloudflare tunnel + DNS records.
 The installer checks every port is free before binding and never
 restarts sui-panel or touches `~/sui-vpn`. Uninstall removes only
 filter3xui components and asks first.
@@ -68,8 +150,10 @@ filter3xui components and asks first.
 
 ```
 sudo filter3xui               numbered menu
+sudo filter3xui install       the full journey (token + hostnames + tunnel + panel + link)
+sudo filter3xui tunnel-setup  save a dashboard tunnel run token and start the tunnel
 sudo filter3xui status        health: panel, XHTTP inbound, tunnel
-sudo filter3xui show          panel URL, ports, tunnel hostname, client link
+sudo filter3xui show          panel URL + login, ports, tunnel hostname, client link
 sudo filter3xui backup        back up the 3x-ui DB + state on the server
 sudo filter3xui restore       restore (lists on-server backups by number)
 sudo filter3xui update-3xui  update 3x-ui (stops when already latest;
@@ -83,8 +167,9 @@ and update.
 
 ## Honest caveat
 
-XHTTP over a **named** tunnel is still unproven: the server-3 v7 test
-(same recipe, standalone Xray) has not run yet. So install first on the
-test server (server 2), never on the important server first. If named
-tunnel XHTTP fails the same way the quick tunnel did, the tunnel is not
-the cause and the recipe needs rethinking, not blind repetition.
+XHTTP over a **named** tunnel is phone-proven. Still, install first on
+a test server, never on the important server first.
+
+Also: a 2026 field report says Iranian DPI extracts SNI on CDN-fronted
+VLESS/WS and blocks such domains within ~24h despite clean-IP rotation.
+Treat Cloudflare as a working but rotating fix, not a permanent one.

@@ -10,43 +10,51 @@ bad()  { FAIL=$((FAIL+1)); echo "FAIL - $1"; }
 # 1. Script syntax.
 if bash -n install.sh; then ok "install.sh syntax"; else bad "install.sh syntax"; fi
 
-# 2. Inbound payload builders produce valid JSON with the right shape.
+# 2. The inbound payload builder produces valid JSON with the PROVEN shape:
+# plain VLESS (decryption none), XHTTP mode packet-up, path <uuid>-vx.
 export VLESS_UUID=11111111-2222-3333-4444-555555555555
 export CLIENT_SUBID=AbCdEfGh12345678
-export VLESS_SERVER_KEY='mlkem768:TESTSERVERKEY:600s'
 export XHTTP_PORT=13088
 # Source only the function definitions: strip the dispatch block at the end.
 sed '/^# ---------------------------------------------------------------- dispatch$/,$d' install.sh > /tmp/filter3xui-funcs.sh
 # shellcheck disable=SC1091
 source /tmp/filter3xui-funcs.sh
-if build_inbound_payload /tmp/inbound-mlkem.json \
-  && python3 -c '
-import json
-b = json.load(open("/tmp/inbound-mlkem.json"))
-s = json.loads(b["settings"]); t = json.loads(b["streamSettings"]); n = json.loads(b["sniffing"])
-assert b["protocol"] == "vless" and b["listen"] == "127.0.0.1" and b["port"] == 13088
-assert s["clients"][0]["flow"] == "", "Vision flow must be empty on XHTTP"
-assert s["decryption"].startswith("mlkem768:"), "server key must be ML-KEM"
-assert t["network"] == "xhttp" and t["xhttpSettings"]["mode"] == "stream-one"
-assert t["xhttpSettings"]["path"] == "11111111-2222-3333-4444-555555555555-vx"
-assert n["enabled"] is True
-'; then ok "mlkem inbound payload shape"; else bad "mlkem inbound payload shape"; fi
-if build_plain_inbound_payload /tmp/inbound-plain.json \
+if build_inbound_payload /tmp/inbound-plain.json \
   && python3 -c '
 import json
 b = json.load(open("/tmp/inbound-plain.json"))
-s = json.loads(b["settings"])
-assert s["decryption"] == "none" and s["clients"][0]["flow"] == ""
-'; then ok "plain inbound payload shape"; else bad "plain inbound payload shape"; fi
+s = json.loads(b["settings"]); t = json.loads(b["streamSettings"]); n = json.loads(b["sniffing"])
+assert b["protocol"] == "vless" and b["listen"] == "127.0.0.1" and b["port"] == 13088
+assert s["clients"][0]["flow"] == "", "Vision flow must be empty on XHTTP"
+assert s["decryption"] == "none", "the proven config is plain VLESS, no ML-KEM"
+assert t["network"] == "xhttp" and t["xhttpSettings"]["mode"] == "packet-up", "the proven mode is packet-up"
+assert t["xhttpSettings"]["host"] == ""
+assert t["xhttpSettings"]["path"] == "11111111-2222-3333-4444-555555555555-vx"
+assert n["enabled"] is True and n["destOverride"] == ["http", "tls", "quic"]
+'; then ok "plain packet-up inbound payload shape"; else bad "plain packet-up inbound payload shape"; fi
 
-# 3. Client link: no Vision flow param, mode stream-one, TLS + SNI = hostname.
-export TUNNEL_HOST=vpn.example.com VLESS_ENKEY='mlkem768:TESTCLIENTKEY:0rtt' VLESS_ENC=mlkem
+# 3. Client link: no Vision flow param, mode from state, plain link carries
+# no encryption param (exactly the phone-proven link).
+export TUNNEL_HOST=vpn.example.com VLESS_ENC=none XHTTP_MODE=packet-up
 LINK=$(client_link main)
 case "$LINK" in
   *'flow='*) bad "client link must not carry a flow param" ;;
-  *'type=xhttp'*'security=tls'*'sni=vpn.example.com'*'mode=stream-one'*) ok "client link shape" ;;
-  *) bad "client link shape: $LINK" ;;
+  *'encryption='*) bad "plain client link must not carry an encryption param: $LINK" ;;
+  *'type=xhttp'*'security=tls'*'sni=vpn.example.com'*'mode=packet-up'*'fp=chrome#main'*) ok "client link shape (plain, packet-up)" ;;
+  *) bad "client link shape (plain, packet-up): $LINK" ;;
 esac
+# Old v0.1.x installs keep their ML-KEM link (mode + encryption from state).
+export VLESS_ENKEY='mlkem768:TESTCLIENTKEY:0rtt' VLESS_ENC=mlkem XHTTP_MODE=stream-one
+LINK=$(client_link main)
+case "$LINK" in
+  *'encryption=mlkem768:TESTCLIENTKEY:0rtt'*'mode=stream-one'*) ok "client link shape (old mlkem install)" ;;
+  *) bad "client link shape (old mlkem install): $LINK" ;;
+esac
+# No XHTTP_MODE in state (old install): the mode stays stream-one.
+unset XHTTP_MODE
+LINK=$(client_link main)
+case "$LINK" in *'mode=stream-one'*) ok "client link defaults to stream-one without XHTTP_MODE" ;; *) bad "client link defaults to stream-one without XHTTP_MODE: $LINK" ;; esac
+export XHTTP_MODE=packet-up VLESS_ENC=none; unset VLESS_ENKEY
 
 # 4. No bare `exit` outside the subshell-safe dispatch (paste-block rule).
 if grep -n '^exit\|^[[:space:]]*exit [0-9]' install.sh | grep -v 'exit 1 ;;' | grep -v 'return 1' >/dev/null; then
@@ -76,17 +84,22 @@ ASK_TEST_VAR="custom.example.com"
 ask_with_default ASK_TEST_VAR "Test prompt" "vpn.example.com" </dev/null
 [ "$ASK_TEST_VAR" = "custom.example.com" ] && ok "ask keeps preset value" || bad "ask keeps preset value"
 
-# 7. xray binary resolution: 3.12 names it xray-linux-amd64, not xray.
-mkdir -p /tmp/f3x-bin
-printf '#!/bin/sh\necho "decryption: mlkem768:FAKESERVER:600s"\necho "encryption: mlkem768:FAKECLIENT:0rtt"\n' > /tmp/f3x-bin/xray-linux-amd64
-chmod +x /tmp/f3x-bin/xray-linux-amd64
-export XUI_BIN_DIR=/tmp/f3x-bin
-KEYS=$(vlessenc_keys)
-case "$KEYS" in
-  'mlkem768:FAKESERVER:600s'*'mlkem768:FAKECLIENT:0rtt'*) ok "xray-linux-amd64 found, keys parsed" ;;
-  *) bad "xray binary resolution: got [$KEYS]" ;;
-esac
-unset XUI_BIN_DIR
+# 7. db_inbound_check reads the stored inbound back from the panel DB.
+export XUI_DB=/tmp/f3x-inbound.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-inbound.db"); db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, settings TEXT, stream_settings TEXT)"); db.execute("INSERT INTO inbounds VALUES(?,?,?)", (1, json.dumps({"decryption":"none","clients":[]}), json.dumps({"xhttpSettings":{"mode":"packet-up","path":"x-vx"}}))); db.commit()'
+OUT=$(db_inbound_check 1); CHECK_RC=$?
+if [ "$CHECK_RC" -eq 0 ] && case "$OUT" in *'decryption=none'*'mode=packet-up'*) true ;; *) false ;; esac; then
+  ok "db_inbound_check passes on the proven settings"
+else
+  bad "db_inbound_check passes on the proven settings (rc=$CHECK_RC, got [$OUT])"
+fi
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-inbound.db"); db.execute("UPDATE inbounds SET stream_settings=? WHERE id=1", (json.dumps({"xhttpSettings":{"mode":"stream-one","path":"x-vx"}}),)); db.commit()'
+if db_inbound_check 1 >/dev/null 2>&1; then bad "db_inbound_check must fail on stream-one"; else ok "db_inbound_check fails on stream-one"; fi
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-inbound.db"); db.execute("UPDATE inbounds SET settings=? WHERE id=1", (json.dumps({"decryption":"mlkem768:KEY:600s","clients":[]}),)); db.commit()'
+if db_inbound_check 1 >/dev/null 2>&1; then bad "db_inbound_check must fail on ML-KEM"; else ok "db_inbound_check fails on ML-KEM"; fi
+if db_inbound_check 99 >/dev/null 2>&1; then bad "db_inbound_check must fail on a missing inbound"; else ok "db_inbound_check fails on a missing inbound"; fi
+unset XUI_DB
 
 # 8. Subscription port in the 3x-ui DB: read + write, plain and JSON shapes.
 export XUI_DB=/tmp/f3x-test.db
@@ -119,7 +132,7 @@ kill $SOCK_PID 2>/dev/null; wait $SOCK_PID 2>/dev/null
 [ "$FREE_PORT" = "18932" ] && ok "first_free_port skips a bound port" || bad "first_free_port skips a bound port (got $FREE_PORT)"
 
 # 5. No secret is echoed to stdout by save_state / show paths (static check).
-if grep -n 'echo.*VLESS_SERVER_KEY\|echo.*TUNNEL_TOKEN\|echo.*PANEL_PASS' install.sh >/dev/null; then
+if grep -n 'echo.*VLESS_SERVER_KEY\|echo.*TUNNEL_TOKEN\|echo.*PANEL_PASS\|echo.*CF_API_TOKEN' install.sh >/dev/null; then
   bad "a secret is echoed somewhere in install.sh"
 else
   ok "no secret echoed in install.sh"
@@ -198,6 +211,15 @@ RESP=$(panel_api_post "add" /tmp/f3x-add.json)
 case "$RESP" in *'"success":true'*|*'"success": true'*) ok "panel api post carries CSRF token" ;; *) bad "panel api post carries CSRF token (got $RESP)" ;; esac
 PANEL_PASS='wrong'
 if panel_login testbase; then bad "panel login must fail on a wrong password"; else ok "panel login fails on a wrong password"; fi
+# 11b. panel_detect must still log in when state holds a stale PANEL_API_BASE
+# (v0.1.4 returned early and the add call went out with no session).
+printf 'XUI_USERNAME=admin\nXUI_PASSWORD=s3cret!\nXUI_PANEL_PORT=18097\nXUI_WEB_BASE_PATH=testbase\n' > /tmp/f3x-result2.env
+export XUI_RESULT=/tmp/f3x-result2.env
+PANEL_API_BASE="bogus/stale/path"
+panel_detect
+DETECT_RC=$?
+if [ "$DETECT_RC" -eq 0 ] && [ "$PANEL_API_BASE" = "testbase/panel/api/inbounds" ]; then ok "panel_detect logs in despite a stale PANEL_API_BASE"; else bad "panel_detect logs in despite a stale PANEL_API_BASE (rc=$DETECT_RC, PANEL_API_BASE=$PANEL_API_BASE)"; fi
+unset XUI_RESULT
 kill $STUB_PID 2>/dev/null; wait $STUB_PID 2>/dev/null
 unset PANEL_PORT PANEL_USER PANEL_PASS
 # CSRF token parser: string obj and dict obj shapes.
@@ -217,6 +239,157 @@ rm -f /tmp/f3x-fake-xui.args
 XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-result.env reset_panel_credentials
 if grep -qx 'setting -username testuser -password testpass123' /tmp/f3x-fake-xui.args 2>/dev/null; then ok "reset_panel_credentials calls x-ui setting with file creds"; else bad "reset_panel_credentials calls x-ui setting with file creds"; fi
 XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-no-such-file reset_panel_credentials && ok "reset_panel_credentials is a no-op without result file" || bad "reset_panel_credentials is a no-op without result file"
+
+# 13. Tunnel config JSON: both hostnames + the 404 catch-all, in order.
+# The ingress PUT replaces the WHOLE config, so the list must be complete.
+if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2053 > /tmp/f3x-ingress.json \
+  && python3 -c '
+import json
+d = json.load(open("/tmp/f3x-ingress.json"))
+ing = d["config"]["ingress"]
+assert len(ing) == 3, ing
+assert ing[0] == {"hostname": "vpn.example.com", "service": "http://127.0.0.1:13088"}, ing[0]
+assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "http://127.0.0.1:2053"}, ing[1]
+assert ing[2] == {"service": "http_status:404"}, ing[2]
+assert d["config"]["warp-routing"] == {"enabled": False}
+'; then ok "tunnel config JSON has both hostnames + 404 catch-all"; else bad "tunnel config JSON has both hostnames + 404 catch-all"; fi
+
+# 14. Cloudflare API flow against a LOCAL stub only (never the real API).
+cat > /tmp/f3x-cf-stub.py <<'PYEOF'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+LOG = open('/tmp/f3x-cf-requests.log', 'a')
+class H(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+    def _log(self, body):
+        LOG.write('%s %s auth=[%s] body=%s\n' % (self.command, self.path, self.headers.get('Authorization', ''), body))
+        LOG.flush()
+    def _auth_ok(self):
+        return self.headers.get('Authorization', '') == 'Bearer test-token'
+    def _bad(self):
+        self._json(403, {"success": False, "errors": [{"code": 9109, "message": "Invalid access token"}], "messages": [], "result": None})
+    def do_GET(self):
+        self._log('')
+        if not self._auth_ok():
+            return self._bad()
+        if self.path.startswith('/client/v4/zones?') or self.path == '/client/v4/zones':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": [{"id": "zone-1", "name": "example.com", "account": {"id": "acc-1", "name": "Test Account"}}], "result_info": {"page": 1, "per_page": 100, "count": 1, "total_count": 1}})
+        elif self.path.startswith('/client/v4/zones/zone-1/dns_records'):
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": []})
+        elif self.path == '/client/v4/accounts/acc-1/cfd_tunnel/tun-1/token':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": "SECRET-RUN-TOKEN-XYZ"})
+        elif self.path == '/client/v4/accounts/acc-1/cfd_tunnel/tun-1':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "tun-1", "name": "filter3xui"}})
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        ln = int(self.headers.get('Content-Length', '0') or '0')
+        raw = self.rfile.read(ln).decode() if ln else ''
+        self._log(raw)
+        if not self._auth_ok():
+            return self._bad()
+        if self.path == '/client/v4/accounts/acc-1/cfd_tunnel':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "tun-1", "name": "filter3xui"}})
+        elif self.path == '/client/v4/zones/zone-1/dns_records':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "dns-1"}})
+        else:
+            self.send_response(404); self.end_headers()
+    def do_PUT(self):
+        ln = int(self.headers.get('Content-Length', '0') or '0')
+        raw = self.rfile.read(ln).decode() if ln else ''
+        self._log(raw)
+        if not self._auth_ok():
+            return self._bad()
+        if self.path == '/client/v4/accounts/acc-1/cfd_tunnel/tun-1/configurations':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": {}})
+        elif self.path == '/client/v4/zones/zone-1/dns_records/dns-1':
+            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "dns-1"}})
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *a):
+        pass
+HTTPServer(('127.0.0.1', 18096), H).serve_forever()
+PYEOF
+rm -f /tmp/f3x-cf-requests.log
+python3 /tmp/f3x-cf-stub.py >/dev/null 2>&1 &
+CF_STUB_PID=$!
+sleep 1
+export CF_API_BASE="http://127.0.0.1:18096/client/v4" CF_API_TOKEN="test-token"
+D=/tmp/f3x-cf-test; rm -rf "$D"; mkdir -p "$D"
+if cf_validate_token 2>/dev/null | grep -q "Test Account"; then ok "cf_validate_token shows the account name"; else bad "cf_validate_token shows the account name"; fi
+ZONE_INFO=$(cf_find_zone "vpn.example.com")
+[ "$ZONE_INFO" = "$(printf 'zone-1\texample.com\tacc-1\tTest Account')" ] && ok "cf_find_zone matches the longest zone suffix" || bad "cf_find_zone matches the longest zone suffix (got [$ZONE_INFO])"
+if cf_find_zone "other.org" >/dev/null 2>&1; then bad "cf_find_zone must fail with no matching zone"; else ok "cf_find_zone fails with no matching zone"; fi
+TUNNEL_ID=$(cf_create_tunnel acc-1 filter3xui)
+[ "$TUNNEL_ID" = "tun-1" ] && ok "cf_create_tunnel returns the tunnel id" || bad "cf_create_tunnel returns the tunnel id (got [$TUNNEL_ID])"
+if cf_tunnel_exists acc-1 tun-1; then ok "cf_tunnel_exists sees the tunnel"; else bad "cf_tunnel_exists sees the tunnel"; fi
+if cf_set_ingress acc-1 tun-1 vpn.example.com 13088 panel.vpn.example.com 2053; then ok "cf_set_ingress succeeds"; else bad "cf_set_ingress succeeds"; fi
+if grep -q 'POST\|PUT' /tmp/f3x-cf-requests.log && grep -q '"hostname": "vpn.example.com"' /tmp/f3x-cf-requests.log \
+  && grep -q '"hostname": "panel.vpn.example.com"' /tmp/f3x-cf-requests.log \
+  && grep -q '"service": "http_status:404"' /tmp/f3x-cf-requests.log; then ok "ingress PUT carries both hostnames + 404 catch-all"; else bad "ingress PUT carries both hostnames + 404 catch-all"; fi
+RUN_TOK=$(cf_tunnel_token acc-1 tun-1)
+OUT=$(save_tunnel_token "$RUN_TOK" 2>&1)
+if [ "$RUN_TOK" = "SECRET-RUN-TOKEN-XYZ" ] && [ "$(stat -c %a "$D/tunnel-token.env" 2>/dev/null)" = "600" ] \
+  && grep -qx 'FILTER3XUI_TUNNEL_TOKEN=SECRET-RUN-TOKEN-XYZ' "$D/tunnel-token.env" \
+  && ! printf '%s' "$OUT" | grep -q 'SECRET-RUN-TOKEN-XYZ'; then
+  ok "run token fetched, stored mode 600, never printed"
+else
+  bad "run token fetched, stored mode 600, never printed (RUN_TOK=[$RUN_TOK] OUT=[$OUT])"
+fi
+if cf_ensure_dns zone-1 vpn.example.com tun-1 && cf_ensure_dns zone-1 panel.vpn.example.com tun-1; then ok "cf_ensure_dns creates both records"; else bad "cf_ensure_dns creates both records"; fi
+if grep -q '"name": "vpn.example.com"' /tmp/f3x-cf-requests.log \
+  && grep -q '"name": "panel.vpn.example.com"' /tmp/f3x-cf-requests.log \
+  && grep -q '"content": "tun-1.cfargotunnel.com"' /tmp/f3x-cf-requests.log \
+  && grep -q '"proxied": true' /tmp/f3x-cf-requests.log; then ok "DNS records are proxied CNAMEs to the tunnel"; else bad "DNS records are proxied CNAMEs to the tunnel"; fi
+if grep -q 'auth=\[Bearer test-token\]' /tmp/f3x-cf-requests.log; then ok "API calls carry the Bearer token"; else bad "API calls carry the Bearer token"; fi
+# 14b. cf_setup_all runs the whole Cloudflare journey against the stub.
+D=/tmp/f3x-cf-setup; rm -rf "$D"; mkdir -p "$D"
+unset TUNNEL_ID
+export TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053
+if cf_setup_all >/dev/null 2>&1; then ok "cf_setup_all completes the Cloudflare journey"; else bad "cf_setup_all completes the Cloudflare journey"; fi
+[ "${TUNNEL_ID:-}" = "tun-1" ] && ok "cf_setup_all records the tunnel id" || bad "cf_setup_all records the tunnel id (got [${TUNNEL_ID:-}])"
+[ "$(stat -c %a "$D/tunnel-token.env" 2>/dev/null)" = "600" ] && ok "cf_setup_all stores the run token mode 600" || bad "cf_setup_all stores the run token mode 600"
+CF_API_TOKEN="bad-token"
+if cf_validate_token >/dev/null 2>&1; then bad "cf_validate_token must fail on a bad token"; else ok "cf_validate_token fails on a bad token"; fi
+CF_API_TOKEN="test-token"
+kill $CF_STUB_PID 2>/dev/null; wait $CF_STUB_PID 2>/dev/null
+unset CF_API_BASE CF_API_TOKEN TUNNEL_ID
+
+# 15. Prompt helpers: hidden input keeps presets, ports validate, token cleaning.
+unset HIDDEN_TEST
+ask_hidden HIDDEN_TEST "prompt" </dev/null
+[ -z "${HIDDEN_TEST:-}" ] && ok "ask_hidden stays empty on non-TTY" || bad "ask_hidden stays empty on non-TTY"
+HIDDEN_TEST="preset-value"
+ask_hidden HIDDEN_TEST "prompt" </dev/null
+[ "$HIDDEN_TEST" = "preset-value" ] && ok "ask_hidden keeps a preset value" || bad "ask_hidden keeps a preset value"
+unset PORT_TEST
+ask_port PORT_TEST "Port" "2053" </dev/null
+[ "${PORT_TEST:-}" = "2053" ] && ok "ask_port uses the default on non-TTY" || bad "ask_port uses the default on non-TTY"
+PORT_TEST="notaport"
+if ask_port PORT_TEST "Port" "2053" </dev/null 2>/dev/null; then bad "ask_port must reject a non-numeric port"; else ok "ask_port rejects a non-numeric port"; fi
+PORT_TEST="70000"
+if ask_port PORT_TEST "Port" "2053" </dev/null 2>/dev/null; then bad "ask_port must reject an out-of-range port"; else ok "ask_port rejects an out-of-range port"; fi
+[ "$(clean_token 'cloudflared tunnel run --token ABC.DEF.GHI')" = "ABC.DEF.GHI" ] && ok "clean_token strips a pasted dashboard command" || bad "clean_token strips a pasted dashboard command"
+[ "$(clean_token 'ABC.DEF.GHI')" = "ABC.DEF.GHI" ] && ok "clean_token keeps a bare token" || bad "clean_token keeps a bare token"
+
+# 16. No personal values anywhere in the deliverable files (the test file
+# itself is excluded: it holds the patterns). The checks are generic on
+# purpose — they catch the user's real domain, account, servers and IPs
+# without naming any of them in this repo: no .loc.cc or .ir hostname, no
+# gmail or workers.dev reference, no public IPv4 address (only the
+# localhost 127.0.0.1 the installer itself uses), no numbered-server
+# reference, no old tunnel name.
+PERSONAL_HITS=$(grep -rInE '\.loc\.cc|[A-Za-z0-9-]+\.ir([^A-Za-z0-9]|$)|gmail|workers\.dev|server [123]\b|xhttp-tunnel' install.sh README.md README-fa.md docs/ CHANGELOG.md 2>/dev/null || true)
+OTHER_IPS=$(grep -rEoh '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' install.sh README.md README-fa.md docs/ CHANGELOG.md 2>/dev/null | grep -v '^127\.0\.0\.1$' | sort -u || true)
+if [ -n "$PERSONAL_HITS" ] || [ -n "$OTHER_IPS" ]; then
+  bad "personal values found in the repo: ${PERSONAL_HITS:-} ${OTHER_IPS:-}"
+else
+  ok "no personal values in the repo"
+fi
 
 echo
 echo "$PASS passed, $FAIL failed"

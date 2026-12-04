@@ -1,5 +1,65 @@
 # Changelog
 
+## 0.2.0 — 2026-12-04
+
+- NEW: `install` is now the whole journey. It prompts, in order, for a
+  Cloudflare API token (hidden prompt; validated live against the zones
+  list, account name shown; required scopes Zone:Read, DNS:Edit,
+  Cloudflare Tunnel:Edit, with the dashboard token-creation link in the
+  prompt and in README), the XHTTP hostname (required, no default), the
+  tunnel name (default `filter3xui`), the panel hostname (default
+  `panel.<xhttp-host>`), the panel port (2053) and the XHTTP port (first
+  free in 13088–13099). Non-TTY runs take the same values from
+  `CF_API_TOKEN`, `TUNNEL_HOST`, `TUNNEL_NAME`, `PANEL_HOST`,
+  `PANEL_PORT`, `XHTTP_PORT`. Everything else is generated.
+- NEW: the installer does the Cloudflare work itself by API (curl +
+  Bearer token, no helper binary): list zones, match the hostname's
+  zone, create the named tunnel (reused on re-runs via the stored
+  tunnel id), PUT the full ingress (XHTTP hostname, panel hostname,
+  http_status:404 catch-all — the PUT replaces the whole config),
+  fetch the run token into `~/filter3xui/tunnel-token.env` (600, never
+  printed), and create/update both proxied DNS CNAMEs.
+- NEW: fallbacks, in order, when there is no API token: a dashboard
+  tunnel run token (the installer prints the exact dashboard steps and
+  asks for the token hidden), or panel-only install with instructions
+  to run `sudo filter3xui tunnel-setup` later. The panel install never
+  blocks on the tunnel.
+- NEW: the final summary is the deliverable — panel URL
+  (`https://<panel-host>/<base>/` when the tunnel is up, otherwise the
+  direct `http://<server-ip>:<panel-port>/` address), panel username
+  and password (from install-result.env), and the client config link.
+  `show` prints the same summary.
+- CHANGE: the inbound is now plain VLESS + XHTTP mode `packet-up` —
+  the phone-proven settings. The plain + packet-up config was
+  phone-tested twice on 2026-12-04 (a standalone Xray test and a direct
+  restore, both working), while the panel-managed ML-KEM / stream-one
+  inbound never connected on the phone. ML-KEM key generation
+  (`xray vlessenc`) and the ML-KEM payload builder are removed; the
+  plain link carries no `encryption` param, exactly like the proven
+  link. The mode is recorded in state (`XHTTP_MODE`) and the client
+  link uses it (fixing the hardcoded `mode=stream-one` bug); installs
+  without it in state keep `stream-one` so old links stay correct.
+- NEW: after creating the inbound, the installer reads the stored
+  inbound back from the panel DB and prints `stored inbound:
+  decryption=..., mode=...`, warning loudly on any mismatch — so a
+  panel that stored something else is caught immediately, not on the
+  phone.
+- FIX: `panel_detect` always logs in fresh. A `PANEL_API_BASE` saved by
+  an earlier run used to skip the login, so the add call went out with
+  no session (latent v0.1.4 bug, never exercised live).
+- Tests: 52 checks (was 26), all against local stubs — a stub
+  Cloudflare API (zones, tunnel, ingress, token, DNS) and the existing
+  stub panel. New coverage: plain/packet-up payload, mode in state +
+  client link, ingress rule completeness, the full Cloudflare flow
+  (Bearer header, token stored mode 600 and never printed, bad-token
+  failure), `db_inbound_check`, `panel_detect` with a stale API base,
+  prompt helpers, and a repo-wide grep for personal values.
+- Docs: README.md, README-fa.md and ARCHITECTURE.md rewritten for the
+  new flow and the plain/packet-up default (with the phone-test
+  evidence); TROUBLESHOOTING updated (manual inbound values, API
+  token / zone / tunnel-name errors); SECURITY.md updated (API token
+  never stored, ML-KEM row removed).
+
 ## 0.1.4 — 2026-12-04
 
 - FIX: panel API login failed 403 with an empty body on 3x-ui 3.12.
