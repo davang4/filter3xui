@@ -62,3 +62,14 @@ That is the intended short-circuit: nothing is downloaded, restarted
 or changed. A major-version jump asks first; answering no leaves the
 current binary untouched. A pre-change snapshot is in
 `~/filter3xui/backups/` before any real update.
+
+## Panel exits at startup: `Error starting sub server: listen tcp :2096: bind: address already in use`
+
+The 3x-ui subscription server shares the panel process: when its port is
+taken (s-ui already holds 2096 on a shared server), x-ui exits entirely
+and the panel never stays up — the web server comes up for a second and
+then the process dies. The installer (v0.1.3+) picks a free subscription
+port automatically and proves the panel answers before creating the
+inbound. Repair an install broken by this clash by re-running the
+one-line install: it keeps the database and panel credentials, moves the
+subscription port to the first free port in 2097–2120, and restarts.

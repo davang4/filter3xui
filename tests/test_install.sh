@@ -76,6 +76,48 @@ ASK_TEST_VAR="custom.example.com"
 ask_with_default ASK_TEST_VAR "Test prompt" "vpn.example.com" </dev/null
 [ "$ASK_TEST_VAR" = "custom.example.com" ] && ok "ask keeps preset value" || bad "ask keeps preset value"
 
+# 7. xray binary resolution: 3.12 names it xray-linux-amd64, not xray.
+mkdir -p /tmp/f3x-bin
+printf '#!/bin/sh\necho "decryption: mlkem768:FAKESERVER:600s"\necho "encryption: mlkem768:FAKECLIENT:0rtt"\n' > /tmp/f3x-bin/xray-linux-amd64
+chmod +x /tmp/f3x-bin/xray-linux-amd64
+export XUI_BIN_DIR=/tmp/f3x-bin
+KEYS=$(vlessenc_keys)
+case "$KEYS" in
+  'mlkem768:FAKESERVER:600s'*'mlkem768:FAKECLIENT:0rtt'*) ok "xray-linux-amd64 found, keys parsed" ;;
+  *) bad "xray binary resolution: got [$KEYS]" ;;
+esac
+unset XUI_BIN_DIR
+
+# 8. Subscription port in the 3x-ui DB: read + write, plain and JSON shapes.
+export XUI_DB=/tmp/f3x-test.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-test.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("subPort","2096")); db.commit()'
+[ "$(db_sub_port)" = "2096" ] && ok "db_sub_port reads plain value" || bad "db_sub_port reads plain value"
+set_db_sub_port 2097 && [ "$(db_sub_port)" = "2097" ] && ok "set_db_sub_port updates plain value" || bad "set_db_sub_port updates plain value"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-test.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("\"2096\"", "subPort")); db.commit()'
+set_db_sub_port 2098
+RAW=$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/f3x-test.db").execute("SELECT value FROM settings WHERE key=\"subPort\"").fetchone()[0])')
+[ "$RAW" = '"2098"' ] && ok "set_db_sub_port keeps JSON-string shape" || bad "set_db_sub_port keeps JSON-string shape (got $RAW)"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-test.db"); db.execute("DELETE FROM settings WHERE key=\"subPort\""); db.commit()'
+set_db_sub_port 2099 && [ "$(db_sub_port)" = "2099" ] && ok "set_db_sub_port inserts missing key" || bad "set_db_sub_port inserts missing key"
+unset XUI_DB
+
+# 9. wait_panel: live port answers, dead port fails.
+python3 -m http.server 18099 --bind 127.0.0.1 >/dev/null 2>&1 &
+HTTP_PID=$!
+sleep 1
+if wait_panel 18099 3; then ok "wait_panel sees a live panel"; else bad "wait_panel sees a live panel"; fi
+kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null
+if wait_panel 18098 2; then bad "wait_panel must fail on a dead port"; else ok "wait_panel fails on a dead port"; fi
+
+# 10. first_free_port skips a bound port.
+python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1",18931)); s.listen(1); time.sleep(8)' &
+SOCK_PID=$!
+sleep 1
+FREE_PORT=$(first_free_port 18931 18933)
+kill $SOCK_PID 2>/dev/null; wait $SOCK_PID 2>/dev/null
+[ "$FREE_PORT" = "18932" ] && ok "first_free_port skips a bound port" || bad "first_free_port skips a bound port (got $FREE_PORT)"
+
 # 5. No secret is echoed to stdout by save_state / show paths (static check).
 if grep -n 'echo.*VLESS_SERVER_KEY\|echo.*TUNNEL_TOKEN\|echo.*PANEL_PASS' install.sh >/dev/null; then
   bad "a secret is echoed somewhere in install.sh"

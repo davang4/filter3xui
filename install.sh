@@ -8,7 +8,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.1.2"
+FILTER3XUI_VERSION="0.1.3"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -24,6 +24,8 @@ XUI_DIR="/usr/local/x-ui"
 XUI_DB="/etc/x-ui/x-ui.db"
 XUI_RESULT="/etc/x-ui/install-result.env"
 XUI_BIN="/usr/local/x-ui/x-ui"
+XUI_BIN_DIR=${XUI_BIN_DIR:-/usr/local/x-ui/bin}
+XUI_DB=${XUI_DB:-/etc/x-ui/x-ui.db}
 XRAY_BIN="/usr/local/x-ui/bin/xray"
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 TUNNEL_UNIT="/etc/systemd/system/filter3xui-tunnel.service"
@@ -120,6 +122,74 @@ valid_tunnel_name() {
   printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'
 }
 
+db_sub_port() {
+  # Prints the subscription port stored in the 3x-ui DB, or nothing.
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT value FROM settings WHERE key='subPort'").fetchone()
+    if row and row[0] is not None:
+        v = row[0]
+        try:
+            j = json.loads(v)
+            if isinstance(j, dict):
+                print(j.get("subPort", ""))
+            else:
+                print(j)
+        except Exception:
+            print(v)
+except Exception:
+    pass
+PYEOF
+}
+
+set_db_sub_port() {
+  # set_db_sub_port <port> — writes the subscription port into the 3x-ui
+  # DB, keeping the stored value's shape (plain digits or JSON string).
+  local port="$1"
+  [ -f "$XUI_DB" ] || { fail "3x-ui DB not found at $XUI_DB"; return 1; }
+  XUI_DB="$XUI_DB" FILTER3XUI_SUB_PORT="$port" python3 - <<'PYEOF'
+import json, os, sqlite3
+port = os.environ["FILTER3XUI_SUB_PORT"]
+db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+row = db.execute("SELECT value FROM settings WHERE key='subPort'").fetchone()
+if row is None:
+    db.execute("INSERT INTO settings(key, value) VALUES('subPort', ?)", (port,))
+else:
+    v = row[0] or ""
+    try:
+        j = json.loads(v)
+        if isinstance(j, dict):
+            j["subPort"] = port
+            new = json.dumps(j)
+        elif isinstance(j, str) and j.isdigit():
+            new = json.dumps(port)
+        elif isinstance(j, int):
+            new = json.dumps(int(port))
+        else:
+            new = port
+    except Exception:
+        new = port
+    db.execute("UPDATE settings SET value=? WHERE key='subPort'", (new,))
+db.commit()
+PYEOF
+  [ "$?" -eq 0 ] || { fail "could not write the subscription port to the 3x-ui DB"; return 1; }
+}
+
+wait_panel() {
+  # wait_panel <port> [tries] — true once the panel answers HTTP on
+  # 127.0.0.1. Any HTTP status counts; only "no answer" fails.
+  local port="$1" tries="${2:-10}" i code
+  for i in $(seq 1 "$tries"); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null || echo "000")
+    case "$code" in [0-9][0-9][0-9]) return 0 ;; esac
+    sleep 1
+  done
+  return 1
+}
+
 require_tunnel_host() {
   # require_tunnel_host — TUNNEL_HOST must end up a valid hostname.
   # Keeps a preset value (env or a previous state.env); otherwise asks on
@@ -175,12 +245,23 @@ installed_xui_version() {
 gen_uuid() { cat /proc/sys/kernel/random/uuid; }
 gen_subid() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16; echo; }
 
+find_xray_bin() {
+  # The xray binary name varies by 3x-ui version (xray vs xray-linux-amd64).
+  local b
+  for b in "$XUI_BIN_DIR/xray" "$XUI_BIN_DIR/xray-linux-amd64"; do
+    [ -x "$b" ] && { printf '%s\n' "$b"; return 0; }
+  done
+  b=$(ls "$XUI_BIN_DIR"/xray* 2>/dev/null | head -1)
+  [ -n "$b" ] && [ -x "$b" ] && { printf '%s\n' "$b"; return 0; }
+  return 1
+}
+
 vlessenc_keys() {
   # Prints server decryption key, then client encryption key (one per line).
   # xray vlessenc output holds two decryption lines and two encryption lines;
   # the server key carries "600s", the client key carries "0rtt".
   local out srv cli
-  [ -x "$XRAY_BIN" ] || return 1
+  XRAY_BIN=$(find_xray_bin) || return 1
   out=$("$XRAY_BIN" vlessenc 2>/dev/null) || return 1
   srv=$(printf '%s\n' "$out" | grep -i 'decryption' | grep '600s' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
   cli=$(printf '%s\n' "$out" | grep -i 'encryption' | grep '0rtt' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
@@ -330,15 +411,23 @@ cmd_install() {
   mkdir -p "$D" "$BACKUP_DIR"
   chmod 700 "$D"
 
-  # --- ports: 3x-ui panel 2053, subscription 2096, XHTTP first free 13088+.
+  # --- ports: 3x-ui panel 2053, XHTTP first free 13088+. The subscription
+  # port must ALSO be free: x-ui exits entirely when its sub server cannot
+  # bind, so a clash kills the whole panel (proven 2026-12-04: s-ui holds
+  # 2096 on a shared server). Pick the first free port in 2097-2120; on
+  # a re-run, keep the port already stored in the 3x-ui DB.
   PANEL_PORT=${PANEL_PORT:-2053}
-  SUB_PORT=${SUB_PORT:-2096}
   XHTTP_PORT=${XHTTP_PORT:-$(first_free_port 13088 13099 || echo "")}
   [ -n "$XHTTP_PORT" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
   require_port_free "$PANEL_PORT" "3x-ui panel" || return 1
-  if ! port_free "$SUB_PORT"; then
-    warn "subscription port $SUB_PORT is taken ($(port_owner "$SUB_PORT")) — 3x-ui will install with it, change it later in Panel Settings -> Subscription"
-    warn "recording the clash in state; the XHTTP inbound itself is unaffected"
+  SUB_PORT=${SUB_PORT:-$(db_sub_port)}
+  if [ -n "$SUB_PORT" ] && port_free "$SUB_PORT"; then
+    info "keeping subscription port $SUB_PORT (already in the 3x-ui DB)"
+  else
+    [ -n "$SUB_PORT" ] && warn "subscription port $SUB_PORT is taken ($(port_owner "$SUB_PORT")) — picking a free one"
+    SUB_PORT=$(first_free_port 2097 2120 || echo "")
+    [ -n "$SUB_PORT" ] || { fail "no free port in 2097-2120 for the subscription server"; return 1; }
+    info "subscription port: $SUB_PORT"
   fi
   require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
 
@@ -364,7 +453,13 @@ cmd_install() {
     bash <(curl -fsSL https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh) "$tag" \
     || { fail "3x-ui install failed"; return 1; }
   XUI_VERSION="$tag"
+  # The upstream installer starts x-ui with its default sub port (2096).
+  # Stop it, enforce our free subscription port in the DB, then start and
+  # prove the panel answers before doing anything else.
+  systemctl stop x-ui.service 2>/dev/null || true
+  set_db_sub_port "$SUB_PORT" || return 1
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
+  wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
 
   # --- self-install the filter3xui command.
   local src
@@ -499,7 +594,7 @@ cmd_show() {
   load_state
   print_banner
   echo "Panel:    http://<server-ip>:${PANEL_PORT:-2053}/${WEBPATH:-?}  (login: sudo cat $XUI_RESULT)"
-  echo "Sub port: ${SUB_PORT:-2096}  (change in Panel Settings -> Subscription if it clashed)"
+  echo "Sub port: ${SUB_PORT:-2096}  (the installer picks a free one; s-ui already holds 2096 on a shared server)"
   echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?})"
   echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
