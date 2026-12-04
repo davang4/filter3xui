@@ -73,3 +73,12 @@ port automatically and proves the panel answers before creating the
 inbound. Repair an install broken by this clash by re-running the
 one-line install: it keeps the database and panel credentials, moves the
 subscription port to the first free port in 2097–2120, and restarts.
+
+## Panel API login fails with 403 and an empty body
+
+On 3x-ui 3.x the login is JSON + CSRF, not the old form POST. A bare
+form POST is rejected 403 by the CSRF middleware before credentials are
+checked, so the 403 does not mean a wrong password. The installer
+(v0.1.4+) mints a CSRF token first (GET /<base>/csrf-token) and POSTs a
+JSON body with the X-CSRF-Token header. Re-run the one-line install to
+repair an install whose inbound was never created for this reason.

@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.4 — 2026-12-04
+
+- FIX: panel API login failed 403 with an empty body on 3x-ui 3.12.
+  The 3.x login is JSON + CSRF, not the old form POST: the installer now
+  mints a CSRF token (GET /<base>/csrf-token), then POSTs a JSON body
+  {username, password, twoFactorCode} with the X-CSRF-Token header, and
+  sends the same header on unsafe API calls (add inbound). The token is
+  re-minted after login, because 3.12 starts a fresh session on login
+  and the pre-login token is dead for later calls. Verified against the
+  3.x OpenAPI-generated client, a stub panel in tests, and a live 3.12
+  panel. A bare form POST is rejected by the CSRF middleware before
+  credentials are even checked, so the 403 did not mean a wrong password.
+- FIX: an upstream RE-install regenerates the DB password but does not
+  rewrite install-result.env, so after a re-run the file and the DB
+  disagree and API login fails. The installer now forces the DB
+  credentials to the file's values (`x-ui setting -username -password`)
+  while x-ui is stopped, before creating the inbound. On a fresh install
+  both already agree, so this is a no-op there.
+
 ## 0.1.3 — 2026-12-04
 
 - FIX: on a server that already runs s-ui, 3x-ui died at startup because

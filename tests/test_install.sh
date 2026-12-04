@@ -125,6 +125,99 @@ else
   ok "no secret echoed in install.sh"
 fi
 
+# 11. Panel login (3.x JSON + CSRF) against a stub panel.
+cat > /tmp/f3x-stub.py <<'PYEOF'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+    def do_GET(self):
+        if self.path.endswith('/csrf-token'):
+            # A fresh token per session: PRELOGIN before login, POSTLOGIN after.
+            token = 'POSTLOGIN' if 'session=AUTH' in self.headers.get('Cookie', '') else 'PRELOGIN'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            # The refresh must not clobber the authenticated session (as on
+            # the real panel); only an anonymous call gets a session cookie.
+            if 'session=AUTH' not in self.headers.get('Cookie', ''):
+                self.send_header('Set-Cookie', 'session=FAKESESSION; Path=/')
+            self.end_headers()
+            self.wfile.write(('{"success":true,"msg":"","obj":"%s"}' % token).encode())
+        elif self.path.endswith('/panel/api/inbounds/list'):
+            if 'session=AUTH' in self.headers.get('Cookie', ''):
+                self._json(200, {"success": True, "msg": "", "obj": []})
+            else:
+                self.send_response(401); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        ln = int(self.headers.get('Content-Length', '0'))
+        raw = self.rfile.read(ln)
+        if self.path.endswith('/login'):
+            ok = (self.headers.get('Content-Type', '').startswith('application/json')
+                  and self.headers.get('X-CSRF-Token') == 'PRELOGIN')
+            try:
+                d = json.loads(raw)
+                ok = ok and d.get('username') == 'admin' and d.get('password') == 's3cret!' and d.get('twoFactorCode') == ''
+            except Exception:
+                ok = False
+            if ok:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Set-Cookie', 'session=AUTH; Path=/')
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"msg":"","obj":null}')
+            else:
+                self._json(400, {"success": False, "msg": "bad login", "obj": None})
+        elif self.path.endswith('/panel/api/inbounds/add'):
+            # Only the POST-login token works for API calls, like the real panel.
+            if (self.headers.get('X-CSRF-Token') == 'POSTLOGIN'
+                    and 'session=AUTH' in self.headers.get('Cookie', '')):
+                self._json(200, {"success": True, "msg": "", "obj": {"id": 1}})
+            else:
+                self.send_response(403); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *a):
+        pass
+HTTPServer(('127.0.0.1', 18097), H).serve_forever()
+PYEOF
+mkdir -p /tmp/f3x-panel-test
+D=/tmp/f3x-panel-test
+export PANEL_PORT=18097 PANEL_USER=admin PANEL_PASS='s3cret!'
+python3 /tmp/f3x-stub.py >/dev/null 2>&1 &
+STUB_PID=$!
+sleep 1
+if panel_login testbase && panel_list_ok testbase; then ok "panel login JSON+CSRF, list ok"; else bad "panel login JSON+CSRF, list ok"; fi
+echo '{}' > /tmp/f3x-add.json
+RESP=$(panel_api_post "add" /tmp/f3x-add.json)
+case "$RESP" in *'"success":true'*|*'"success": true'*) ok "panel api post carries CSRF token" ;; *) bad "panel api post carries CSRF token (got $RESP)" ;; esac
+PANEL_PASS='wrong'
+if panel_login testbase; then bad "panel login must fail on a wrong password"; else ok "panel login fails on a wrong password"; fi
+kill $STUB_PID 2>/dev/null; wait $STUB_PID 2>/dev/null
+unset PANEL_PORT PANEL_USER PANEL_PASS
+# CSRF token parser: string obj and dict obj shapes.
+parse_csrf_token '{"success":true,"obj":"TOK123"}' | grep -qx TOK123 && ok "csrf token parse (string obj)" || bad "csrf token parse (string obj)"
+parse_csrf_token '{"success":true,"obj":{"csrfToken":"TOK456"}}' | grep -qx TOK456 && ok "csrf token parse (dict obj)" || bad "csrf token parse (dict obj)"
+parse_csrf_token '{"success":false,"obj":""}' | grep -qx '' && ok "csrf token parse (empty)" || bad "csrf token parse (empty)"
+
+# 12. reset_panel_credentials syncs the DB creds to install-result.env.
+cat > /tmp/f3x-fake-xui <<'SHEOF'
+#!/bin/bash
+printf '%s\n' "$*" >> /tmp/f3x-fake-xui.args
+exit 0
+SHEOF
+chmod +x /tmp/f3x-fake-xui
+printf 'XUI_USERNAME=testuser\nXUI_PASSWORD=testpass123\n' > /tmp/f3x-result.env
+rm -f /tmp/f3x-fake-xui.args
+XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-result.env reset_panel_credentials
+if grep -qx 'setting -username testuser -password testpass123' /tmp/f3x-fake-xui.args 2>/dev/null; then ok "reset_panel_credentials calls x-ui setting with file creds"; else bad "reset_panel_credentials calls x-ui setting with file creds"; fi
+XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-no-such-file reset_panel_credentials && ok "reset_panel_credentials is a no-op without result file" || bad "reset_panel_credentials is a no-op without result file"
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -57,8 +57,11 @@ subscription. The XHTTP inbound listens on localhost only.
 
 ## Panel API use
 
-The installer logs in to the panel (POST /login, form-encoded, session
-cookie) and creates the inbound with the panel's add-inbound endpoint.
+The installer logs in to the panel (GET /<base>/csrf-token, then POST
+/login with a JSON body {username, password, twoFactorCode} and the
+X-CSRF-Token header; the token is re-minted after login, because 3.12
+starts a fresh session on login) and creates the inbound with the
+panel's add-inbound endpoint, sending the same header.
 The exact path varies by 3x-ui version, so the installer probes
 `/<webpath>/panel/inbound/add`, `/<webpath>/panel/api/inbounds/add`
 and the `/managepanel/` variants, and uses the first that answers with

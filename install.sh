@@ -8,7 +8,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.1.3"
+FILTER3XUI_VERSION="0.1.4"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -178,6 +178,29 @@ PYEOF
   [ "$?" -eq 0 ] || { fail "could not write the subscription port to the 3x-ui DB"; return 1; }
 }
 
+reset_panel_credentials() {
+  # reset_panel_credentials — force the 3x-ui DB credentials to the values
+  # in install-result.env. An upstream RE-install regenerates the DB
+  # password but does NOT rewrite that file, so after a re-run the file
+  # and the DB disagree and every API login fails (proven 2026-12-04).
+  # On a fresh install both already agree, so this is a no-op there.
+  # Never aborts the install: on failure it warns and lets panel_detect
+  # report the login problem instead. Call while x-ui is stopped.
+  local user pass
+  [ -f "$XUI_RESULT" ] || return 0
+  # shellcheck disable=SC1090
+  . "$XUI_RESULT"
+  user=${XUI_USERNAME:-}; pass=${XUI_PASSWORD:-}
+  [ -n "$user" ] && [ -n "$pass" ] || return 0
+  [ -x "$XUI_BIN" ] || return 0
+  if "$XUI_BIN" setting -username "$user" -password "$pass" >/dev/null 2>&1; then
+    info "panel credentials synced to install-result.env"
+  else
+    warn "could not sync panel credentials (panel API login may fail — see TROUBLESHOOTING)"
+  fi
+  return 0
+}
+
 wait_panel() {
   # wait_panel <port> [tries] — true once the panel answers HTTP on
   # 127.0.0.1. Any HTTP status counts; only "no answer" fails.
@@ -269,21 +292,64 @@ vlessenc_keys() {
 }
 
 # ---------------------------------------------------------------- panel API
-# 3x-ui's API path varies by version (web base path prefix, and the React UI
-# uses /managepanel/). panel_detect tries the known shapes and records the
-# one that answers, so later commands reuse it.
+# 3x-ui 3.x login is JSON + CSRF, not the old form POST: mint a CSRF token
+# (GET /<base>/csrf-token, obj is the token string), then POST /<base>/login
+# with a JSON body {username, password, twoFactorCode} and the token in the
+# X-CSRF-Token header. A bare form POST is rejected 403 with an empty body
+# by the CSRF middleware, before credentials are even checked (proven
+# 2026-12-04). Cookie-based unsafe requests (add inbound) also carry the
+# token header. API paths still vary by version (web base path prefix, and
+# the React UI uses /managepanel/), so panel_detect tries the known shapes.
 COOKIE_JAR=""
+CSRF_TOKEN=""
 PANEL_USER=""; PANEL_PASS=""; PANEL_PORT=""; WEBPATH=""
 PANEL_API_BASE=""
 
+parse_csrf_token() {
+  # parse_csrf_token <json-body> — prints the token string.
+  # (Takes the body as an argument, not stdin: python3 -c reads its program
+  # from -c and the JSON from the pipe, so the two never collide.)
+  printf '%s' "$1" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    o = d.get("obj", "")
+    if isinstance(o, str):
+        print(o)
+    elif isinstance(o, dict):
+        print(o.get("token", "") or o.get("csrfToken", "") or o.get("csrf_token", ""))
+except Exception:
+    pass
+' 2>/dev/null
+}
+
+login_body() {
+  # Prints the JSON login body for the current PANEL_USER/PANEL_PASS.
+  PANEL_USER="$PANEL_USER" PANEL_PASS="$PANEL_PASS" python3 -c 'import json,os; print(json.dumps({"username":os.environ["PANEL_USER"],"password":os.environ["PANEL_PASS"],"twoFactorCode":""}))'
+}
+
 panel_login() {
-  local base="$1" code
+  local base="$1" code token body csrf_resp
   COOKIE_JAR="$D/.cookie.$$"
+  CSRF_TOKEN=""
   rm -f "$COOKIE_JAR"
-  code=$(curl -sk -c "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
-    --data-urlencode "username=$PANEL_USER" --data-urlencode "password=$PANEL_PASS" \
+  csrf_resp=$(curl -sk -c "$COOKIE_JAR" \
+    "http://127.0.0.1:$PANEL_PORT/$base/csrf-token" 2>/dev/null || true)
+  token=$(parse_csrf_token "$csrf_resp")
+  [ -n "$token" ] || return 1
+  CSRF_TOKEN="$token"
+  body=$(login_body)
+  code=$(curl -sk -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
+    -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF_TOKEN" \
+    --data "$body" \
     "http://127.0.0.1:$PANEL_PORT/$base/login" 2>/dev/null || echo "000")
-  [ "$code" = "200" ] && [ -s "$COOKIE_JAR" ]
+  [ "$code" = "200" ] && [ -s "$COOKIE_JAR" ] && grep -q '"success"[[:space:]]*:[[:space:]]*true' "$D/.login.out" || return 1
+  # The session changes on login: mint a fresh token for later API calls.
+  # The pre-login token is not valid for them (proven on a live panel).
+  csrf_resp=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+    "http://127.0.0.1:$PANEL_PORT/$base/csrf-token" 2>/dev/null || true)
+  token=$(parse_csrf_token "$csrf_resp")
+  [ -n "$token" ] && CSRF_TOKEN="$token"
+  return 0
 }
 
 panel_list_ok() {
@@ -320,7 +386,9 @@ panel_detect() {
 
 panel_api_post() {
   # panel_api_post <endpoint-suffix> <json-file> — prints response body.
+  # Unsafe requests need the CSRF token header (cookie-based session).
   curl -sk -b "$COOKIE_JAR" -H 'Content-Type: application/json' \
+    -H "X-CSRF-Token: $CSRF_TOKEN" \
     -X POST --data @"$2" \
     "http://127.0.0.1:$PANEL_PORT/$PANEL_API_BASE/$1" 2>/dev/null
 }
@@ -443,8 +511,9 @@ cmd_install() {
   info "hostname: $TUNNEL_HOST — tunnel: $TUNNEL_NAME"
 
   # --- install 3x-ui (non-interactive, pinned version). Re-running keeps
-  # the existing DB and panel credentials; the upstream installer does not
-  # wipe them. Never touches ~/sui-vpn or sui-panel.
+  # the existing DB, but an upstream re-install regenerates the DB password
+  # without rewriting install-result.env — reset_panel_credentials below
+  # forces the DB back to the file's values. Never touches ~/sui-vpn or sui-panel.
   backup_before_change
   local tag
   tag=$(resolve_latest_tag)
@@ -457,6 +526,7 @@ cmd_install() {
   # Stop it, enforce our free subscription port in the DB, then start and
   # prove the panel answers before doing anything else.
   systemctl stop x-ui.service 2>/dev/null || true
+  reset_panel_credentials
   set_db_sub_port "$SUB_PORT" || return 1
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
   wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
