@@ -5,7 +5,7 @@
 نمی‌شود و کانفیگ مستقیم در پنل ساخته می‌شود.
 
 ```
-موبایل ──▶ x3.dar.loc.cc ──▶ Cloudflare ──▶ تانل ثابت ──▶ cloudflared
+موبایل ──▶ vpn.example.com ──▶ Cloudflare ──▶ تانل ثابت ──▶ cloudflared
         ──▶ XHTTP اینباند 3x-ui (127.0.0.1:13088) ──▶ اینترنت
 ```
 
@@ -24,24 +24,21 @@ curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz 
 cd filter3xui-main && sudo bash install.sh install
 ```
 
-نصب‌کننده موقع نصب دو چیز را می‌پرسد و برای هر دو یک پیش‌فرض دارد؛
-اگر Enter بزنی همان پیش‌فرض می‌ماند، اگر نام دیگری می‌خواهی همان‌جا
-تایپ کن:
+نصب‌کننده موقع نصب نام دامنه را می‌پرسد (پیش‌فرض ندارد؛ دامنه خودت را
+تایپ کن، مثلاً `vpn.example.com`) و نام تانل را هم می‌پرسد که پیش‌فرضش
+`filter3xui` است و با Enter همان می‌ماند.
 
-- Public hostname: `x3.dar.loc.cc` (ساب‌دامنه‌ای که تانل به آن وصل می‌شود)
-- Tunnel name: `filter3xui`
-
-اگر نصب بدون ترمینال اجرا شود (پایپ یا خودکار)، سوالی پرسیده نمی‌شود
-و همان پیش‌فرض‌ها استفاده می‌شوند.
+اگر نصب بدون ترمینال اجرا شود (پایپ یا خودکار)، دامنه باید از قبل با
+متغیر `TUNNEL_HOST` داده شده باشد؛ در غیر این صورت نصب می‌ایستد.
 
 بعد از نصب، دستور سراسری `sudo filter3xui` منوی شماره‌دار را نشان می‌دهد.
 
 ## ساخت تانل (دو قدم در داشبورد، بعد یک دستور)
 
-۱. در داشبورد کلادفلر (حساب edvardgomin): Zero Trust ← Networks ←
+۱. در داشبورد کلادفلر: Zero Trust ← Networks ←
    Tunnels ← Create ← Cloudflared ← نام: `filter3xui`.
 ۲. در همان تانل، Public Hostname اضافه کن:
-   - Hostname: `x3.dar.loc.cc` (یا ساب‌دامنه‌ای که انتخاب کردی)
+   - Hostname: `vpn.example.com` (یا ساب‌دامنه‌ای که انتخاب کردی)
    - Service: `http://127.0.0.1:13088` (پورتی که نصب‌کننده چاپ کرده)
    - بقیه را خالی بگذار. رکورد DNS به‌صورت خودکار ساخته می‌شود.
 ۳. روی سرور:
@@ -63,7 +60,7 @@ sudo filter3xui tunnel-setup
 - لینک را کپی کن. لینک چیزی شبیه این است:
 
 ```
-vless://UUID@x3.dar.loc.cc:443?encryption=ENKEY&type=xhttp&host=x3.dar.loc.cc&path=UUID-vx&security=tls&sni=x3.dar.loc.cc&mode=stream-one&fp=chrome#main
+vless://UUID@vpn.example.com:443?encryption=ENKEY&type=xhttp&host=vpn.example.com&path=UUID-vx&security=tls&sni=vpn.example.com&mode=stream-one&fp=chrome#main
 ```
 
 کلاینت: **v2rayNG یا Hiddify**. توجه: XHTTP در SFA (سینگ‌باکس) کار
@@ -114,14 +111,10 @@ sudo filter3xui version       نسخه‌ها
 قبل از نصب و آپدیت، اسنپ‌شات خودکار از دیتابیس + وضعیت گرفته می‌شود
 (۵ تای آخر نگه داشته می‌شود).
 
-## صادقانه: چه چیزی هنوز ثابت نشده
+## صادقانه
 
-XHTTP روی **تانل ثابت** هنوز تست نشده است. تست v7 روی سرور ۳ (همان روش،
-با Xray دستی) هنوز اجرا نشده. پس:
-
-1. اولین نصب حتماً روی **سرور تست** (سرور ۲) باشد، نه سرور ۱.
-2. اگر XHTTP روی تانل ثابت هم مثل تانل موقت وصل نشد، یعنی مشکل از
-   تانل نیست و باید سراغ روش دیگری رفت؛ بی‌هدف تکرار نمی‌کنیم.
+روش XHTTP روی تانل ثابت با تست گوشی تایید شده است. با این حال اولین
+نصب را روی یک سرور تست انجام بده، نه سرور اصلی.
 
 همچنین طبق گزارش میدانی ۲۰۲۶، DPI ایران SNI را روی VLESS/WS پشت CDN هم
 استخراج می‌کند و چنین دامنه‌هایی ممکن است ظرف حدود یک روز بلاک شوند؛

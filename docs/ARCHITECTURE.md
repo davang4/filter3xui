@@ -4,7 +4,7 @@
 
 ```
 phone (v2rayNG / Hiddify)
-  -> https://<hostname> (e.g. x3.dar.loc.cc) :443
+  -> https://<hostname> (e.g. vpn.example.com) :443
   -> Cloudflare edge (named tunnel, TLS terminates at the edge)
   -> cloudflared on the server (outbound-only, --protocol quic)
   -> 127.0.0.1:<xhttp-port>  (3x-ui Xray VLESS-XHTTP inbound)
@@ -45,16 +45,14 @@ subscription. The XHTTP inbound listens on localhost only.
 ## Coexistence with filtersui (s-ui)
 
 - Ports are disjoint by construction and verified free before binding:
-  panel 2053, sub 2096, XHTTP first free in 13088–13099. The standalone
-  XHTTP test on server 3 uses 13087 and is never taken.
+  panel 2053, sub 2096, XHTTP first free in 13088–13099 (13087 is skipped).
 - Services are disjoint: `x-ui.service` + `filter3xui-tunnel.service`
   vs `sui-panel.service` and the s-ui tunnel units. The installer never
   restarts sui-panel.
 - Files are disjoint: /usr/local/x-ui, /etc/x-ui, ~/filter3xui vs
   ~/sui-vpn. No shared state, no shared workers/KV.
 - Cloudflare resources are disjoint: its own tunnel (`filter3xui`,
-  distinct name per server) and its own DNS hostname. The existing
-  `xhttp-tunnel` / `xhttp.dar.loc.cc` test setup is untouched.
+  distinct name per server) and its own DNS hostname.
 - Uninstall removes only the rows above.
 
 ## Panel API use

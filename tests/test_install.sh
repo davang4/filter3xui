@@ -40,11 +40,11 @@ assert s["decryption"] == "none" and s["clients"][0]["flow"] == ""
 '; then ok "plain inbound payload shape"; else bad "plain inbound payload shape"; fi
 
 # 3. Client link: no Vision flow param, mode stream-one, TLS + SNI = hostname.
-export HOSTNAME=x3.dar.loc.cc VLESS_ENKEY='mlkem768:TESTCLIENTKEY:0rtt' VLESS_ENC=mlkem
+export TUNNEL_HOST=vpn.example.com VLESS_ENKEY='mlkem768:TESTCLIENTKEY:0rtt' VLESS_ENC=mlkem
 LINK=$(client_link main)
 case "$LINK" in
   *'flow='*) bad "client link must not carry a flow param" ;;
-  *'type=xhttp'*'security=tls'*'sni=x3.dar.loc.cc'*'mode=stream-one'*) ok "client link shape" ;;
+  *'type=xhttp'*'security=tls'*'sni=vpn.example.com'*'mode=stream-one'*) ok "client link shape" ;;
   *) bad "client link shape: $LINK" ;;
 esac
 
@@ -56,7 +56,7 @@ else
 fi
 
 # 6. Install-time naming: hostname/tunnel validation + ask defaults.
-if valid_hostname "x3.dar.loc.cc" && valid_hostname "a-b.example.co.uk" \
+if valid_hostname "vpn.example.com" && valid_hostname "a-b.example.co.uk" \
   && ! valid_hostname "bad name" && ! valid_hostname "-bad.example.com" \
   && ! valid_hostname "example.com/" && ! valid_hostname "no-dot"; then
   ok "hostname validation"
@@ -70,10 +70,10 @@ else
   bad "tunnel name validation"
 fi
 unset ASK_TEST_VAR
-ask_with_default ASK_TEST_VAR "Test prompt" "x3.dar.loc.cc" </dev/null
-[ "${ASK_TEST_VAR:-}" = "x3.dar.loc.cc" ] && ok "ask default on non-TTY" || bad "ask default on non-TTY"
+ask_with_default ASK_TEST_VAR "Test prompt" "vpn.example.com" </dev/null
+[ "${ASK_TEST_VAR:-}" = "vpn.example.com" ] && ok "ask default on non-TTY" || bad "ask default on non-TTY"
 ASK_TEST_VAR="custom.example.com"
-ask_with_default ASK_TEST_VAR "Test prompt" "x3.dar.loc.cc" </dev/null
+ask_with_default ASK_TEST_VAR "Test prompt" "vpn.example.com" </dev/null
 [ "$ASK_TEST_VAR" = "custom.example.com" ] && ok "ask keeps preset value" || bad "ask keeps preset value"
 
 # 5. No secret is echoed to stdout by save_state / show paths (static check).

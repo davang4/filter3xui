@@ -8,7 +8,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.1.1"
+FILTER3XUI_VERSION="0.1.2"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -46,7 +46,7 @@ save_state() {
     printf 'PANEL_PORT=%s\n' "${PANEL_PORT:-}"
     printf 'SUB_PORT=%s\n' "${SUB_PORT:-}"
     printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
-    printf 'HOSTNAME=%s\n' "${HOSTNAME:-}"
+    printf 'TUNNEL_HOST=%s\n' "${TUNNEL_HOST:-}"
     printf 'TUNNEL_NAME=%s\n' "${TUNNEL_NAME:-filter3xui}"
     printf 'VLESS_UUID=%s\n' "${VLESS_UUID:-}"
     printf 'VLESS_ENKEY=%s\n' "${VLESS_ENKEY:-}"
@@ -118,6 +118,24 @@ valid_tunnel_name() {
   # valid_tunnel_name <name> — Cloudflare tunnel names: letters, digits,
   # hyphen and underscore, 1-64 chars.
   printf '%s' "$1" | grep -Eq '^[A-Za-z0-9_-]{1,64}$'
+}
+
+require_tunnel_host() {
+  # require_tunnel_host — TUNNEL_HOST must end up a valid hostname.
+  # Keeps a preset value (env or a previous state.env); otherwise asks on
+  # a TTY and loops until the answer is valid, or fails on a non-TTY run.
+  # There is deliberately NO example default: this repo is public, so no
+  # real domain may appear in it.
+  if [ -n "${TUNNEL_HOST:-}" ] && valid_hostname "$TUNNEL_HOST"; then return 0; fi
+  TUNNEL_HOST=""
+  if [ -t 0 ]; then
+    while ! valid_hostname "$TUNNEL_HOST"; do
+      read -r -p "Public hostname for the tunnel (e.g. vpn.example.com): " TUNNEL_HOST || TUNNEL_HOST=""
+    done
+    return 0
+  fi
+  fail "no valid hostname: set TUNNEL_HOST (e.g. TUNNEL_HOST=vpn.example.com) or run interactively"
+  return 1
 }
 
 backup_before_change() {
@@ -324,21 +342,16 @@ cmd_install() {
   fi
   require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
 
-  # --- names: ask on a TTY, with defaults; a preset value or a non-TTY
-  # run keeps the default, so the install never hangs on a question.
-  ask_with_default HOSTNAME "Public hostname for the tunnel" "x3.dar.loc.cc"
-  while ! valid_hostname "$HOSTNAME"; do
-    warn "not a valid hostname: $HOSTNAME"
-    HOSTNAME=""
-    ask_with_default HOSTNAME "Public hostname for the tunnel" "x3.dar.loc.cc"
-  done
+  # --- names: the hostname is required input (no example default — this
+  # repo is public). The tunnel name has a generic default.
+  require_tunnel_host || return 1
   ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
   while ! valid_tunnel_name "$TUNNEL_NAME"; do
     warn "tunnel name must be letters, digits, - or _: $TUNNEL_NAME"
     TUNNEL_NAME=""
     ask_with_default TUNNEL_NAME "Tunnel name" "filter3xui"
   done
-  info "hostname: $HOSTNAME — tunnel: $TUNNEL_NAME"
+  info "hostname: $TUNNEL_HOST — tunnel: $TUNNEL_NAME"
 
   # --- install 3x-ui (non-interactive, pinned version). Re-running keeps
   # the existing DB and panel credentials; the upstream installer does not
@@ -413,7 +426,7 @@ cmd_install() {
   info "install done. Next steps:"
   echo "  1. Create the named tunnel in the Cloudflare dashboard (or ask Muse to create it by API):"
   echo "     Zero Trust -> Networks -> Tunnels -> Create -> Cloudflared -> name: ${TUNNEL_NAME:-filter3xui}"
-  echo "     Public hostname: ${HOSTNAME:-x3.dar.loc.cc} -> http://127.0.0.1:$XHTTP_PORT"
+  echo "     Public hostname: $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
   echo "  2. Run: sudo filter3xui tunnel-setup   (paste the tunnel run token at the hidden prompt)"
   echo "  3. Add clients in the 3x-ui panel, or run: sudo filter3xui show"
   cmd_show
@@ -422,7 +435,7 @@ cmd_install() {
 cmd_tunnel_setup() {
   need_root || return 1
   load_state
-  HOSTNAME=${HOSTNAME:-x3.dar.loc.cc}
+  require_tunnel_host || return 1
   TUNNEL_NAME=${TUNNEL_NAME:-filter3xui}
   [ -x "$CLOUDFLARED_BIN" ] || { fail "cloudflared not found — run: sudo filter3xui install"; return 1; }
   mkdir -p "$D"; chmod 700 "$D"
@@ -464,7 +477,7 @@ EOF
     if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then ok="yes"; break; fi
   done
   if [ -n "$ok" ]; then
-    info "tunnel connected: $HOSTNAME -> 127.0.0.1:${XHTTP_PORT:-13088}"
+    info "tunnel connected: $TUNNEL_HOST -> 127.0.0.1:${XHTTP_PORT:-13088}"
   else
     warn "tunnel has not registered yet — check: journalctl -u filter3xui-tunnel.service -n 30"
   fi
@@ -475,10 +488,10 @@ client_link() {
   local name="${1:-main}"
   if [ "${VLESS_ENC:-mlkem}" = "mlkem" ] && [ -n "${VLESS_ENKEY:-}" ]; then
     printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
-      "$VLESS_UUID" "$HOSTNAME" "$VLESS_ENKEY" "$HOSTNAME" "$VLESS_UUID" "$HOSTNAME" "$name"
+      "$VLESS_UUID" "$TUNNEL_HOST" "$VLESS_ENKEY" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$name"
   else
     printf 'vless://%s@%s:443?encryption=none&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
-      "$VLESS_UUID" "$HOSTNAME" "$HOSTNAME" "$VLESS_UUID" "$HOSTNAME" "$name"
+      "$VLESS_UUID" "$TUNNEL_HOST" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$name"
   fi
 }
 
@@ -488,10 +501,10 @@ cmd_show() {
   echo "Panel:    http://<server-ip>:${PANEL_PORT:-2053}/${WEBPATH:-?}  (login: sudo cat $XUI_RESULT)"
   echo "Sub port: ${SUB_PORT:-2096}  (change in Panel Settings -> Subscription if it clashed)"
   echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?})"
-  echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> ${HOSTNAME:-x3.dar.loc.cc}"
+  echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
   echo "Client link (add a client named 'main' in the panel first, or use this UUID):"
-  if [ -n "${VLESS_UUID:-}" ] && [ -n "${HOSTNAME:-}" ]; then client_link main; echo; else echo "  (run install first)"; fi
+  if [ -n "${VLESS_UUID:-}" ] && [ -n "${TUNNEL_HOST:-}" ]; then client_link main; echo; else echo "  (run install first)"; fi
   echo
   echo "Clients use v2rayNG or Hiddify. XHTTP does NOT work in SFA/sing-box."
 }
@@ -618,7 +631,7 @@ cmd_menu() {
   while true; do
     print_banner
     load_state
-    echo "Panel (fixed): http://<server-ip>:${PANEL_PORT:-2053}   Tunnel: ${HOSTNAME:-x3.dar.loc.cc}"
+    echo "Panel (fixed): http://<server-ip>:${PANEL_PORT:-2053}   Tunnel: $TUNNEL_HOST"
     echo
     echo " 1) install       2) status        3) show"
     echo " 4) tunnel-setup  5) backup        6) restore"

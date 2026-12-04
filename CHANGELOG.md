@@ -1,12 +1,21 @@
 # Changelog
 
+## 0.1.2 — 2026-12-04
+
+- Removed every personal address from the repo: no real domain, account
+  name or server reference remains in the installer, docs or tests
+  (`vpn.example.com` is used as an example only). The hostname is now
+  required input at install time — there is no example default to accept
+  by mistake. The installer variable is renamed HOSTNAME → TUNNEL_HOST
+  (the old name collided with bash's own HOSTNAME).
+
 ## 0.1.1 — 2026-12-04
 
-- Install now asks for the public hostname (default `x3.dar.loc.cc`) and
-  the tunnel name (default `filter3xui`): pressing Enter keeps the
-  default, typing another name uses it. A preset value or a non-TTY run
-  keeps the defaults, so an unattended install never hangs on a
-  question. Both answers are validated.
+- Install now asks for the public hostname and the tunnel name at
+  install time: pressing Enter keeps the default, typing another name
+  uses it. A preset value or a non-TTY run keeps the defaults, so an
+  unattended install never hangs on a question. Both answers are
+  validated.
 
 ## 0.1.0 — 2026-12-04
 

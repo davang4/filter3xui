@@ -5,7 +5,7 @@ Cloudflare named tunnel (Argo). The server IP never appears anywhere, and
 configs are built directly in the panel.
 
 ```
-phone ──▶ x3.dar.loc.cc ──▶ Cloudflare ──▶ named tunnel ──▶ cloudflared
+phone ──▶ vpn.example.com ──▶ Cloudflare ──▶ named tunnel ──▶ cloudflared
       ──▶ 3x-ui XHTTP inbound (127.0.0.1:13088) ──▶ internet
 ```
 
@@ -25,16 +25,16 @@ cd filter3xui-main && sudo bash install.sh install
 ```
 
 Then `sudo filter3xui` opens the numbered menu. At install time the
-installer asks for the public hostname (default `x3.dar.loc.cc`) and the
-tunnel name (default `filter3xui`); pressing Enter keeps the default,
-typing another name uses it. A non-TTY run keeps the defaults and never
-asks.
+installer asks for the public hostname (required — no default; type your
+own domain, e.g. `vpn.example.com`) and the tunnel name (default
+`filter3xui`; pressing Enter keeps it). A non-TTY run needs TUNNEL_HOST
+set in the environment and never asks.
 
 ## Tunnel setup
 
 1. Cloudflare dashboard: Zero Trust → Networks → Tunnels → Create →
    Cloudflared → name: `filter3xui`.
-2. Add a Public Hostname: `x3.dar.loc.cc` → `http://127.0.0.1:13088`
+2. Add a Public Hostname: `vpn.example.com` → `http://127.0.0.1:13088`
    (the port the installer printed). DNS is created automatically.
 3. On the server: `sudo filter3xui tunnel-setup` and type the tunnel run
    token at the hidden prompt. It is stored mode 600 and never printed.
