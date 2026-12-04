@@ -1,0 +1,609 @@
+#!/bin/bash
+# filter3xui — 3x-ui panel + VLESS-XHTTP over a Cloudflare named tunnel.
+# Installs MHSanaei 3x-ui alongside an existing filtersui/s-ui setup on the
+# same server, with zero interference: separate ports, services, directories,
+# database, tunnel and DNS record. Never touches ~/sui-vpn or sui-panel.
+# One-command install:
+#   curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz | tar xz
+#   cd filter3xui-main && sudo bash install.sh install
+# After install the global command is: sudo filter3xui
+
+FILTER3XUI_VERSION="0.1.0"
+XUI_PIN_FALLBACK="v3.11.0"
+
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+  TARGET_HOME=$(eval echo "~$SUDO_USER")
+else
+  TARGET_HOME=${HOME:-/root}
+fi
+D="$TARGET_HOME/filter3xui"
+STATE="$D/state.env"
+BACKUP_DIR="$D/backups"
+
+XUI_DIR="/usr/local/x-ui"
+XUI_DB="/etc/x-ui/x-ui.db"
+XUI_RESULT="/etc/x-ui/install-result.env"
+XUI_BIN="/usr/local/x-ui/x-ui"
+XRAY_BIN="/usr/local/x-ui/bin/xray"
+CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
+TUNNEL_UNIT="/etc/systemd/system/filter3xui-tunnel.service"
+
+# ---------------------------------------------------------------- helpers
+info()  { echo "[filter3xui] $*"; }
+warn()  { echo "[filter3xui] WARNING: $*" >&2; }
+fail()  { echo "[filter3xui] ERROR: $*" >&2; }
+
+need_root() {
+  if [ "$EUID" -ne 0 ]; then fail "run as root (sudo)"; return 1; fi
+  return 0
+}
+
+load_state() { [ -f "$STATE" ] && . "$STATE"; return 0; }
+
+save_state() {
+  mkdir -p "$D"
+  {
+    printf 'PANEL_PORT=%s\n' "${PANEL_PORT:-}"
+    printf 'SUB_PORT=%s\n' "${SUB_PORT:-}"
+    printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
+    printf 'HOSTNAME=%s\n' "${HOSTNAME:-}"
+    printf 'TUNNEL_NAME=%s\n' "${TUNNEL_NAME:-filter3xui}"
+    printf 'VLESS_UUID=%s\n' "${VLESS_UUID:-}"
+    printf 'VLESS_ENKEY=%s\n' "${VLESS_ENKEY:-}"
+    printf 'VLESS_SERVER_KEY=%s\n' "${VLESS_SERVER_KEY:-}"
+    printf 'VLESS_ENC=%s\n' "${VLESS_ENC:-mlkem}"
+    printf 'INBOUND_ID=%s\n' "${INBOUND_ID:-}"
+    printf 'CLIENT_SUBID=%s\n' "${CLIENT_SUBID:-}"
+    printf 'XUI_VERSION=%s\n' "${XUI_VERSION:-}"
+    printf 'PANEL_API_BASE=%s\n' "${PANEL_API_BASE:-}"
+  } > "$STATE"
+  chmod 600 "$STATE"
+}
+
+port_free() {
+  # port_free <port> — true when nothing listens on the TCP port.
+  ! ss -tln 2>/dev/null | grep -q ":$1 "
+}
+
+port_owner() {
+  # port_owner <port> — prints the process holding the port, if any.
+  ss -tlnp 2>/dev/null | grep ":$1 " | head -1 | sed 's/^ *//'
+}
+
+first_free_port() {
+  # first_free_port <start> <end> — prints the first free TCP port in range.
+  local p
+  for p in $(seq "$1" "$2"); do
+    if port_free "$p"; then echo "$p"; return 0; fi
+  done
+  return 1
+}
+
+require_port_free() {
+  # require_port_free <port> <what> — stop with the remedy when taken.
+  local port="$1" what="$2" owner
+  if port_free "$port"; then return 0; fi
+  owner=$(port_owner "$port")
+  fail "port $port ($what) is already in use: ${owner:-unknown process}"
+  fail "free it first, or re-run with a different port — nothing was changed"
+  return 1
+}
+
+backup_before_change() {
+  # Snapshot the 3x-ui DB + state before install/update. Keeps the last 5.
+  mkdir -p "$BACKUP_DIR"
+  local stamp f
+  stamp=$(date +%Y%m%d-%H%M%S)
+  f="$BACKUP_DIR/pre-change-$stamp.tar.gz"
+  local items=()
+  [ -f "$XUI_DB" ] && items+=("$XUI_DB")
+  [ -f "$STATE" ] && items+=("$STATE")
+  [ -f "$D/tunnel-token.env" ] && items+=("$D/tunnel-token.env")
+  if [ "${#items[@]}" -eq 0 ]; then return 0; fi
+  tar -czf "$f" "${items[@]}" 2>/dev/null || { warn "pre-change backup failed"; return 1; }
+  chmod 600 "$f"
+  ls -t "$BACKUP_DIR"/pre-change-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
+  info "pre-change snapshot: $f"
+}
+
+resolve_latest_tag() {
+  # Latest stable 3x-ui tag, or the pinned fallback when unreachable.
+  local url tag
+  url=$(curl -sSLI -o /dev/null -w '%{url_effective}' --retry 3 --retry-delay 2 \
+    --connect-timeout 10 --max-time 30 \
+    "https://github.com/MHSanaei/3x-ui/releases/latest" 2>/dev/null || true)
+  tag=${url##*/}
+  if [ -n "$tag" ] && [ "$tag" != "latest" ]; then echo "$tag"; else echo "$XUI_PIN_FALLBACK"; fi
+}
+
+installed_xui_version() {
+  if [ -x "$XUI_BIN" ]; then
+    "$XUI_BIN" version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1
+  fi
+  return 0
+}
+
+gen_uuid() { cat /proc/sys/kernel/random/uuid; }
+gen_subid() { tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16; echo; }
+
+vlessenc_keys() {
+  # Prints server decryption key, then client encryption key (one per line).
+  # xray vlessenc output holds two decryption lines and two encryption lines;
+  # the server key carries "600s", the client key carries "0rtt".
+  local out srv cli
+  [ -x "$XRAY_BIN" ] || return 1
+  out=$("$XRAY_BIN" vlessenc 2>/dev/null) || return 1
+  srv=$(printf '%s\n' "$out" | grep -i 'decryption' | grep '600s' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
+  cli=$(printf '%s\n' "$out" | grep -i 'encryption' | grep '0rtt' | head -1 | sed 's/^[^:]*:[[:space:]]*//')
+  printf '%s\n%s\n' "$srv" "$cli"
+}
+
+# ---------------------------------------------------------------- panel API
+# 3x-ui's API path varies by version (web base path prefix, and the React UI
+# uses /managepanel/). panel_detect tries the known shapes and records the
+# one that answers, so later commands reuse it.
+COOKIE_JAR=""
+PANEL_USER=""; PANEL_PASS=""; PANEL_PORT=""; WEBPATH=""
+PANEL_API_BASE=""
+
+panel_login() {
+  local base="$1" code
+  COOKIE_JAR="$D/.cookie.$$"
+  rm -f "$COOKIE_JAR"
+  code=$(curl -sk -c "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
+    --data-urlencode "username=$PANEL_USER" --data-urlencode "password=$PANEL_PASS" \
+    "http://127.0.0.1:$PANEL_PORT/$base/login" 2>/dev/null || echo "000")
+  [ "$code" = "200" ] && [ -s "$COOKIE_JAR" ]
+}
+
+panel_list_ok() {
+  local base="$1" path out
+  for path in "panel/api/inbounds/list" "panel/inbound/list"; do
+    out=$(curl -sk -b "$COOKIE_JAR" \
+      "http://127.0.0.1:$PANEL_PORT/$base/$path" 2>/dev/null || true)
+    if printf '%s' "$out" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
+      PANEL_API_BASE="$base/${path%/list}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+panel_detect() {
+  # Reads panel creds from install-result.env, logs in, finds a working API.
+  local base
+  [ -f "$XUI_RESULT" ] || { fail "no $XUI_RESULT — is 3x-ui installed?"; return 1; }
+  # shellcheck disable=SC1090
+  . "$XUI_RESULT"
+  PANEL_USER=$XUI_USERNAME; PANEL_PASS=$XUI_PASSWORD
+  PANEL_PORT=$XUI_PANEL_PORT; WEBPATH=$XUI_WEB_BASE_PATH
+  [ -n "$PANEL_API_BASE" ] && return 0
+  for base in "$WEBPATH" "managepanel"; do
+    if panel_login "$base" && panel_list_ok "$base"; then
+      info "panel API found at /$PANEL_API_BASE"
+      return 0
+    fi
+  done
+  fail "could not log in to the 3x-ui panel API (tried /$WEBPATH and /managepanel)"
+  return 1
+}
+
+panel_api_post() {
+  # panel_api_post <endpoint-suffix> <json-file> — prints response body.
+  curl -sk -b "$COOKIE_JAR" -H 'Content-Type: application/json' \
+    -X POST --data @"$2" \
+    "http://127.0.0.1:$PANEL_PORT/$PANEL_API_BASE/$1" 2>/dev/null
+}
+
+build_inbound_payload() {
+  # build_inbound_payload <out-file> — 3x-ui add-inbound body.
+  # settings / streamSettings / sniffing must be JSON *strings*, not objects.
+  # XHTTP inbound: NO Vision flow (Xray rejects flow on XHTTP), mode stream-one
+  # (auto is buggy, xray-core #5635), ML-KEM VLESS encryption as the auth layer.
+  local out="$1" settings stream sniffing
+  settings=$(python3 -c 'import json,sys; print(json.dumps({"clients":[{"id":sys.argv[1],"flow":"","email":"main","limitIp":0,"totalGB":0,"expiryTime":0,"enable":True,"tgId":"","subId":sys.argv[2]}],"decryption":sys.argv[3],"fallbacks":[]}))' \
+    "$VLESS_UUID" "$CLIENT_SUBID" "$VLESS_SERVER_KEY")
+  stream=$(python3 -c 'import json,sys; print(json.dumps({"network":"xhttp","security":"none","xhttpSettings":{"path":sys.argv[1],"host":"","mode":"stream-one","headers":{},"noSSE":False,"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":8,"maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":0,"hMaxReusableSecs":0,"hKeepAlivePeriod":0}},"sockopt":{"acceptProxyProtocol":False,"tcpFastOpen":False}}))' \
+    "$VLESS_UUID-vx")
+  sniffing=$(python3 -c 'import json; print(json.dumps({"enabled":True,"destOverride":["http","tls","quic"],"metadataOnly":False}))')
+  python3 - "$out" "$settings" "$stream" "$sniffing" <<'PYEOF'
+import json, sys
+out, settings, stream, sniffing = sys.argv[1:5]
+body = {
+    "up": 0, "down": 0, "total": 0,
+    "remark": "filter3xui-xhttp",
+    "enable": True, "expiryTime": 0,
+    "listen": "127.0.0.1", "port": int(__import__("os").environ.get("XHTTP_PORT", "13088")),
+    "protocol": "vless",
+    "settings": settings,
+    "streamSettings": stream,
+    "sniffing": sniffing,
+    "allocate": json.dumps({"strategy": "always", "refresh": 5, "concurrency": 3}),
+}
+with open(out, "w") as f:
+    json.dump(body, f)
+PYEOF
+}
+
+build_plain_inbound_payload() {
+  # Same as build_inbound_payload but with decryption "none" (no ML-KEM).
+  # Fallback when `xray vlessenc` cannot produce keys on this host.
+  local out="$1" settings stream sniffing
+  settings=$(python3 -c 'import json,sys; print(json.dumps({"clients":[{"id":sys.argv[1],"flow":"","email":"main","limitIp":0,"totalGB":0,"expiryTime":0,"enable":True,"tgId":"","subId":sys.argv[2]}],"decryption":"none","fallbacks":[]}))' \
+    "$VLESS_UUID" "$CLIENT_SUBID")
+  stream=$(python3 -c 'import json,sys; print(json.dumps({"network":"xhttp","security":"none","xhttpSettings":{"path":sys.argv[1],"host":"","mode":"stream-one","headers":{},"noSSE":False,"xPaddingBytes":"100-1000","xmux":{"maxConcurrency":8,"maxConnections":0,"cMaxReuseTimes":0,"hMaxRequestTimes":0,"hKeepAlivePeriod":0}},"sockopt":{"acceptProxyProtocol":False,"tcpFastOpen":False}}))' \
+    "$VLESS_UUID-vx")
+  sniffing=$(python3 -c 'import json; print(json.dumps({"enabled":True,"destOverride":["http","tls","quic"],"metadataOnly":False}))')
+  python3 - "$out" "$settings" "$stream" "$sniffing" <<'PYEOF'
+import json, sys, os
+out, settings, stream, sniffing = sys.argv[1:5]
+body = {
+    "up": 0, "down": 0, "total": 0,
+    "remark": "filter3xui-xhttp",
+    "enable": True, "expiryTime": 0,
+    "listen": "127.0.0.1", "port": int(os.environ.get("XHTTP_PORT", "13088")),
+    "protocol": "vless",
+    "settings": settings,
+    "streamSettings": stream,
+    "sniffing": sniffing,
+    "allocate": json.dumps({"strategy": "always", "refresh": 5, "concurrency": 3}),
+}
+with open(out, "w") as f:
+    json.dump(body, f)
+PYEOF
+}
+
+# ---------------------------------------------------------------- commands
+print_banner() {
+  echo "  ___________________________"
+  echo " /                           \\"
+  echo " |  filter3xui  v$FILTER3XUI_VERSION        |"
+  echo " |  3x-ui + XHTTP + CF tunnel |"
+  echo " \\___________________________/"
+}
+
+cmd_version() {
+  print_banner
+  echo "filter3xui: $FILTER3XUI_VERSION"
+  echo "3x-ui:      ${XUI_VERSION:-$(installed_xui_version || echo unknown)}"
+  if [ -x "$CLOUDFLARED_BIN" ]; then
+    echo "cloudflared: $($CLOUDFLARED_BIN --version 2>/dev/null | head -1)"
+  else
+    echo "cloudflared: not installed"
+  fi
+}
+
+cmd_install() {
+  need_root || return 1
+  load_state
+  command -v curl >/dev/null || { fail "curl is required"; return 1; }
+  command -v python3 >/dev/null || { fail "python3 is required"; return 1; }
+  mkdir -p "$D" "$BACKUP_DIR"
+  chmod 700 "$D"
+
+  # --- ports: 3x-ui panel 2053, subscription 2096, XHTTP first free 13088+.
+  PANEL_PORT=${PANEL_PORT:-2053}
+  SUB_PORT=${SUB_PORT:-2096}
+  XHTTP_PORT=${XHTTP_PORT:-$(first_free_port 13088 13099 || echo "")}
+  [ -n "$XHTTP_PORT" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
+  require_port_free "$PANEL_PORT" "3x-ui panel" || return 1
+  if ! port_free "$SUB_PORT"; then
+    warn "subscription port $SUB_PORT is taken ($(port_owner "$SUB_PORT")) — 3x-ui will install with it, change it later in Panel Settings -> Subscription"
+    warn "recording the clash in state; the XHTTP inbound itself is unaffected"
+  fi
+  require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
+
+  # --- install 3x-ui (non-interactive, pinned version). Re-running keeps
+  # the existing DB and panel credentials; the upstream installer does not
+  # wipe them. Never touches ~/sui-vpn or sui-panel.
+  backup_before_change
+  local tag
+  tag=$(resolve_latest_tag)
+  info "installing 3x-ui $tag (panel :$PANEL_PORT, XHTTP :$XHTTP_PORT)"
+  XUI_NONINTERACTIVE=1 XUI_PANEL_PORT="$PANEL_PORT" XUI_SSL_MODE=none \
+    bash <(curl -fsSL https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh) "$tag" \
+    || { fail "3x-ui install failed"; return 1; }
+  XUI_VERSION="$tag"
+  systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
+
+  # --- self-install the filter3xui command.
+  local src
+  src=$(readlink -f "$0")
+  if [ "$src" != "/usr/local/bin/filter3xui" ]; then
+    cp "$src" /usr/local/bin/filter3xui && chmod 755 /usr/local/bin/filter3xui
+  fi
+
+  # --- VLESS identity + ML-KEM keys for the XHTTP inbound.
+  VLESS_UUID=${VLESS_UUID:-$(gen_uuid)}
+  CLIENT_SUBID=${CLIENT_SUBID:-$(gen_subid)}
+  local keys srv cli
+  keys=$(vlessenc_keys || true)
+  srv=$(printf '%s\n' "$keys" | sed -n '1p')
+  cli=$(printf '%s\n' "$keys" | sed -n '2p')
+  if [ -n "$srv" ] && [ -n "$cli" ]; then
+    VLESS_SERVER_KEY="$srv"; VLESS_ENKEY="$cli"; VLESS_ENC="mlkem"
+    info "ML-KEM VLESS encryption keys generated"
+  else
+    VLESS_SERVER_KEY="none"; VLESS_ENKEY="none"; VLESS_ENC="none"
+    warn "xray vlessenc produced no keys on this host — inbound will use plain VLESS (decryption none)"
+  fi
+  save_state
+
+  # --- create the XHTTP inbound through the panel API.
+  export XHTTP_PORT
+  local payload="$D/.inbound.json" resp inbound_id
+  if [ "$VLESS_ENC" = "mlkem" ]; then
+    build_inbound_payload "$payload"
+  else
+    build_plain_inbound_payload "$payload"
+  fi
+  python3 -m json.tool "$payload" >/dev/null || { fail "inbound payload is not valid JSON"; return 1; }
+  if panel_detect; then
+    resp=$(panel_api_post "add" "$payload")
+    if printf '%s' "$resp" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
+      inbound_id=$(printf '%s' "$resp" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("obj",{}).get("id",""))' 2>/dev/null)
+      INBOUND_ID="$inbound_id"; save_state
+      info "XHTTP inbound created (id ${inbound_id:-unknown}, port $XHTTP_PORT)"
+    else
+      warn "panel API did not create the inbound: ${resp:-no response}"
+      warn "create it by hand in the panel (exact values are in README-fa.md, section XHTTP)"
+    fi
+  else
+    warn "panel API unreachable — create the XHTTP inbound by hand (README-fa.md, section XHTTP)"
+  fi
+  rm -f "$COOKIE_JAR" "$D/.login.out" "$payload"
+
+  # --- cloudflared (tunnel binary only; the tunnel itself is set up
+  # separately by `filter3xui tunnel-setup` after the dashboard steps).
+  if [ ! -x "$CLOUDFLARED_BIN" ]; then
+    info "downloading cloudflared"
+    curl -fsSL -o "$CLOUDFLARED_BIN" \
+      https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+      && chmod +x "$CLOUDFLARED_BIN" || warn "cloudflared download failed — install it and re-run tunnel-setup"
+  fi
+
+  echo
+  info "install done. Next steps:"
+  echo "  1. Create the named tunnel in the Cloudflare dashboard (or ask Muse to create it by API):"
+  echo "     Zero Trust -> Networks -> Tunnels -> Create -> Cloudflared -> name: ${TUNNEL_NAME:-filter3xui}"
+  echo "     Public hostname: ${HOSTNAME:-x3.dar.loc.cc} -> http://127.0.0.1:$XHTTP_PORT"
+  echo "  2. Run: sudo filter3xui tunnel-setup   (paste the tunnel run token at the hidden prompt)"
+  echo "  3. Add clients in the 3x-ui panel, or run: sudo filter3xui show"
+  cmd_show
+}
+
+cmd_tunnel_setup() {
+  need_root || return 1
+  load_state
+  HOSTNAME=${HOSTNAME:-x3.dar.loc.cc}
+  TUNNEL_NAME=${TUNNEL_NAME:-filter3xui}
+  [ -x "$CLOUDFLARED_BIN" ] || { fail "cloudflared not found — run: sudo filter3xui install"; return 1; }
+  mkdir -p "$D"; chmod 700 "$D"
+  echo "Tunnel run token (from the dashboard: Tunnels -> $TUNNEL_NAME -> Configure)."
+  echo "It is typed hidden and stored mode 600; it never leaves this server."
+  local token
+  read -r -s -p "Tunnel token: " token; echo
+  token=${token##*--token }
+  token=${token%% *}
+  if [ "${#token}" -lt 100 ]; then
+    fail "token looks too short — paste the long code after the word 'token' in the dashboard command"
+    return 1
+  fi
+  printf 'FILTER3XUI_TUNNEL_TOKEN=%s\n' "$token" > "$D/tunnel-token.env"
+  chmod 600 "$D/tunnel-token.env"
+  unset token
+  save_state
+  cat > "$TUNNEL_UNIT" <<EOF
+[Unit]
+Description=filter3xui Cloudflare tunnel ($TUNNEL_NAME)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=$D/tunnel-token.env
+ExecStart=/bin/sh -c 'exec $CLOUDFLARED_BIN tunnel --no-autoupdate --protocol quic run --token "\$FILTER3XUI_TUNNEL_TOKEN"'
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now filter3xui-tunnel.service || systemctl restart filter3xui-tunnel.service
+  local ok=""
+  for _ in $(seq 1 15); do
+    sleep 2
+    if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then ok="yes"; break; fi
+  done
+  if [ -n "$ok" ]; then
+    info "tunnel connected: $HOSTNAME -> 127.0.0.1:${XHTTP_PORT:-13088}"
+  else
+    warn "tunnel has not registered yet — check: journalctl -u filter3xui-tunnel.service -n 30"
+  fi
+}
+
+client_link() {
+  # client_link <name> — prints the VLESS share link for the inbound.
+  local name="${1:-main}"
+  if [ "${VLESS_ENC:-mlkem}" = "mlkem" ] && [ -n "${VLESS_ENKEY:-}" ]; then
+    printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
+      "$VLESS_UUID" "$HOSTNAME" "$VLESS_ENKEY" "$HOSTNAME" "$VLESS_UUID" "$HOSTNAME" "$name"
+  else
+    printf 'vless://%s@%s:443?encryption=none&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=stream-one&fp=chrome#%s' \
+      "$VLESS_UUID" "$HOSTNAME" "$HOSTNAME" "$VLESS_UUID" "$HOSTNAME" "$name"
+  fi
+}
+
+cmd_show() {
+  load_state
+  print_banner
+  echo "Panel:    http://<server-ip>:${PANEL_PORT:-2053}/${WEBPATH:-?}  (login: sudo cat $XUI_RESULT)"
+  echo "Sub port: ${SUB_PORT:-2096}  (change in Panel Settings -> Subscription if it clashed)"
+  echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?})"
+  echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> ${HOSTNAME:-x3.dar.loc.cc}"
+  echo
+  echo "Client link (add a client named 'main' in the panel first, or use this UUID):"
+  if [ -n "${VLESS_UUID:-}" ] && [ -n "${HOSTNAME:-}" ]; then client_link main; echo; else echo "  (run install first)"; fi
+  echo
+  echo "Clients use v2rayNG or Hiddify. XHTTP does NOT work in SFA/sing-box."
+}
+
+cmd_status() {
+  load_state
+  print_banner
+  local fail_count=0
+  check() { if [ "$2" = "0" ]; then echo "PASS $1"; else echo "FAIL $1"; fail_count=$((fail_count+1)); fi; }
+  systemctl is-active --quiet x-ui.service 2>/dev/null; check "3x-ui panel service" "$?"
+  if [ -n "${PANEL_PORT:-}" ]; then
+    curl -sk --max-time 5 -o /dev/null "http://127.0.0.1:$PANEL_PORT/" 2>/dev/null; check "panel answers on 127.0.0.1:$PANEL_PORT" "$?"
+  fi
+  if [ -n "${XHTTP_PORT:-}" ]; then
+    ss -tln 2>/dev/null | grep -q ":$XHTTP_PORT "; check "XHTTP inbound listening on $XHTTP_PORT" "$?"
+  fi
+  systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; check "tunnel service" "$?"
+  if systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; then
+    journalctl -u filter3xui-tunnel.service --no-pager -n 100 2>/dev/null | grep -q "Registered tunnel connection"
+    check "tunnel registered with Cloudflare" "$?"
+  fi
+  [ "$fail_count" -eq 0 ] && echo "All checks passed." || echo "$fail_count check(s) failed."
+  return 0
+}
+
+cmd_backup() {
+  need_root || return 1
+  load_state
+  mkdir -p "$TARGET_HOME"
+  local stamp f
+  stamp=$(date +%Y%m%d-%H%M%S)
+  f="$TARGET_HOME/filter3xui-backup-$stamp.tar.gz"
+  local items=()
+  [ -f "$XUI_DB" ] && items+=("$XUI_DB")
+  [ -f "$STATE" ] && items+=("$STATE")
+  [ -f "$D/tunnel-token.env" ] && items+=("$D/tunnel-token.env")
+  [ "${#items[@]}" -eq 0 ] && { fail "nothing to back up"; return 1; }
+  tar -czf "$f" "${items[@]}" 2>/dev/null || { fail "backup failed"; return 1; }
+  chmod 600 "$f"
+  info "backup: $f ($(du -h "$f" | cut -f1))"
+  echo "download: scp root@<server-ip>:$f ."
+}
+
+cmd_restore() {
+  need_root || return 1
+  local choice f
+  echo "On-server backups:"
+  ls -t "$TARGET_HOME"/filter3xui-backup-*.tar.gz "$BACKUP_DIR"/pre-change-*.tar.gz 2>/dev/null | cat -n || { fail "no backups found"; return 1; }
+  read -r -p "Restore number (or full path to a backup file): " choice
+  case "$choice" in
+    ''|*[!0-9]*) f="$choice" ;;
+    *) f=$(ls -t "$TARGET_HOME"/filter3xui-backup-*.tar.gz "$BACKUP_DIR"/pre-change-*.tar.gz 2>/dev/null | sed -n "${choice}p") ;;
+  esac
+  [ -f "$f" ] || { fail "backup not found: $f"; return 1; }
+  read -r -p "Restore $f ? This replaces the current 3x-ui DB and state. [y/N] " yn
+  case "$yn" in y|Y) ;; *) echo "aborted"; return 0 ;; esac
+  backup_before_change
+  tar -xzf "$f" -C / 2>/dev/null || { fail "restore failed"; return 1; }
+  systemctl restart x-ui.service 2>/dev/null || true
+  systemctl restart filter3xui-tunnel.service 2>/dev/null || true
+  info "restored from $f"
+}
+
+cmd_uninstall() {
+  need_root || return 1
+  echo "This removes ONLY filter3xui: the 3x-ui panel, its DB, the tunnel"
+  echo "service and ~/filter3xui. It never touches ~/sui-vpn or sui-panel."
+  read -r -p "Uninstall filter3xui? [y/N] " yn
+  case "$yn" in y|Y) ;; *) echo "aborted"; return 0 ;; esac
+  backup_before_change
+  systemctl disable --now filter3xui-tunnel.service 2>/dev/null || true
+  systemctl disable --now x-ui.service 2>/dev/null || true
+  rm -f "$TUNNEL_UNIT"
+  systemctl daemon-reload
+  rm -rf "$XUI_DIR" /etc/x-ui /usr/local/bin/filter3xui
+  info "filter3xui removed. Backups in $TARGET_HOME/filter3xui-backup-*.tar.gz were kept."
+}
+
+cmd_update_3xui() {
+  need_root || return 1
+  load_state
+  local cur latest cur_maj latest_maj
+  cur=$(installed_xui_version || true)
+  latest=$(resolve_latest_tag)
+  if [ -n "$cur" ] && [ "$cur" = "$latest" ]; then
+    info "3x-ui is already the latest version ($cur) — nothing to do"
+    return 0
+  fi
+  cur_maj=$(printf '%s' "$cur" | cut -d. -f1)
+  latest_maj=$(printf '%s' "$latest" | cut -d. -f1)
+  if [ -n "$cur_maj" ] && [ -n "$latest_maj" ] && [ "$cur_maj" != "$latest_maj" ]; then
+    echo "Major version jump: $cur -> $latest. Major jumps can migrate the DB."
+    read -r -p "Continue with the update? [y/N] " yn
+    case "$yn" in y|Y) ;; *) echo "aborted — current binary untouched"; return 0 ;; esac
+  fi
+  backup_before_change
+  info "updating 3x-ui $cur -> $latest"
+  XUI_NONINTERACTIVE=1 bash <(curl -fsSL https://raw.githubusercontent.com/MHSanaei/3x-ui/master/install.sh) "$latest" \
+    || { fail "update failed — pre-change snapshot is in $BACKUP_DIR"; return 1; }
+  XUI_VERSION="$latest"; save_state
+  systemctl restart x-ui.service 2>/dev/null || true
+  info "3x-ui updated to $latest"
+}
+
+cmd_help() {
+  print_banner
+  cat <<'EOF'
+Usage: filter3xui <command>
+  install        Install 3x-ui + XHTTP inbound + cloudflared (beside filtersui)
+  tunnel-setup   Save the tunnel run token and start the Cloudflare tunnel
+  status         Health checks: panel, XHTTP inbound, tunnel
+  show           Panel URL, ports, tunnel hostname, client link
+  backup         Back up the 3x-ui DB + state to the server
+  restore        Restore a backup (lists on-server backups by number)
+  update-3xui    Update 3x-ui (says "already latest" and stops when it is)
+  uninstall      Remove ONLY filter3xui (asks first)
+  version        Show filter3xui / 3x-ui / cloudflared versions
+  menu           This numbered menu
+  help           This help
+EOF
+}
+
+cmd_menu() {
+  while true; do
+    print_banner
+    load_state
+    echo "Panel (fixed): http://<server-ip>:${PANEL_PORT:-2053}   Tunnel: ${HOSTNAME:-x3.dar.loc.cc}"
+    echo
+    echo " 1) install       2) status        3) show"
+    echo " 4) tunnel-setup  5) backup        6) restore"
+    echo " 7) update-3xui  8) uninstall     9) version"
+    echo " 0) exit"
+    echo
+    local sel
+    read -r -p "Select [0-9]: " sel || return 0
+    case "$sel" in
+      1) cmd_install ;; 2) cmd_status ;; 3) cmd_show ;;
+      4) cmd_tunnel_setup ;; 5) cmd_backup ;; 6) cmd_restore ;;
+      7) cmd_update_3xui ;; 8) cmd_uninstall ;; 9) cmd_version ;;
+      0|q|quit|exit) return 0 ;;
+      *) echo "unknown selection: $sel" ;;
+    esac
+    echo
+    read -r -p "Press Enter to continue..." _dummy || return 0
+  done
+}
+
+# ---------------------------------------------------------------- dispatch
+case "${1:-menu}" in
+  install)      cmd_install ;;
+  tunnel-setup) cmd_tunnel_setup ;;
+  status)       cmd_status ;;
+  show)         cmd_show ;;
+  backup)       cmd_backup ;;
+  restore)      cmd_restore ;;
+  uninstall)    cmd_uninstall ;;
+  update-3xui)  cmd_update_3xui ;;
+  version)      cmd_version ;;
+  help)         cmd_help ;;
+  menu)         cmd_menu ;;
+  *) echo "unknown command: $1"; cmd_help; exit 1 ;;
+esac

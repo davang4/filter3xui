@@ -1,0 +1,64 @@
+# Troubleshooting
+
+## `install` stops: "port 2053 is already in use"
+
+Something else holds the panel port. The installer names the process.
+Free the port, or edit the port in `~/filter3xui/state.env` (PANEL_PORT)
+and re-run. The installer never kills anything by itself.
+
+## `install` warns: "subscription port 2096 is taken"
+
+The 3x-ui subscription server cannot bind 2096. The XHTTP inbound is
+unaffected. Change it in the panel: Panel Settings → Subscription →
+Subscription Port → pick a free port (e.g. 2097) → restart the panel
+from the panel UI. Record the new port in `~/filter3xui/state.env`
+(SUB_PORT).
+
+## "panel API unreachable — create the XHTTP inbound by hand"
+
+The installer could not log in to the panel API (the API path differs
+between 3x-ui versions). The panel itself is installed and usable.
+Create the inbound in the panel UI (Inbounds → Add):
+
+- Protocol VLESS, Port = the XHTTP port from `sudo filter3xui show`,
+  Listen 127.0.0.1
+- Transmission: XHTTP, Path `<uuid>-vx`, Mode `stream-one`
+- Flow: leave empty (no Vision on XHTTP — Xray rejects it)
+- VLESS Encryption: paste the server decryption key from
+  `~/filter3xui/state.env` (VLESS_SERVER_KEY); if it is `none`, set
+  Decryption to `none`
+- Sniffing on, destOverride http, tls, quic
+- Add a client; its UUID must be the VLESS_UUID in state.env (or update
+  state.env with the new UUID and re-run `show` for the link)
+
+## Tunnel service fails: "Registered tunnel connection" never appears
+
+Check the log: `journalctl -u filter3xui-tunnel.service -n 50`.
+Common causes: wrong run token (re-run `sudo filter3xui tunnel-setup`
+and paste the token from Tunnels → filter3xui → Configure), or the
+tunnel's public hostname has no ingress rule (dashboard → the tunnel →
+Public Hostname → `<hostname>` → `http://127.0.0.1:<xhttp-port>`).
+
+## The client never connects, but the tunnel is up
+
+1. In v2rayNG/Hiddify, fully disconnect and reconnect (a stale xmux
+   session after a server-side restart hangs silently).
+2. Check the inbound is listening: `ss -tln | grep 1308`.
+3. Check the panel: the inbound must show as running, and the client
+   must exist with the same UUID as the link.
+4. Do NOT test with SFA — sing-box has no XHTTP, in any version.
+
+## App shows "connected" but nothing loads
+
+Same symptom as the quick-tunnel XHTTP test: sessions establish and
+pass a little traffic, then die. That points at the Cloudflare edge
+killing the long-lived XHTTP stream, not at the config. Report the
+exact symptom with the time it worked before dying; do not keep
+re-installing — it will not change the outcome.
+
+## `update-3xui` says "already the latest version"
+
+That is the intended short-circuit: nothing is downloaded, restarted
+or changed. A major-version jump asks first; answering no leaves the
+current binary untouched. A pre-change snapshot is in
+`~/filter3xui/backups/` before any real update.
