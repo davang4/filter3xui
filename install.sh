@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.2"
+FILTER3XUI_VERSION="0.2.3"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -48,6 +48,7 @@ save_state() {
   mkdir -p "$D"
   {
     printf 'PANEL_PORT=%s\n' "${PANEL_PORT:-}"
+    printf 'PANEL_SCHEME=%s\n' "${PANEL_SCHEME:-http}"
     printf 'PANEL_HOST=%s\n' "${PANEL_HOST:-}"
     printf 'SUB_PORT=%s\n' "${SUB_PORT:-}"
     printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
@@ -78,6 +79,27 @@ port_owner() {
   ss -tlnp 2>/dev/null | grep ":$1 " | head -1 | sed 's/^ *//'
 }
 
+port_held_by_xui() {
+  # port_held_by_xui <port> — true when the port belongs to the x-ui
+  # install itself: either a listener on it is the x-ui process, or
+  # the port is one of the existing install's panel/sub ports from the
+  # DB and no other process is identifiably holding it. The installer
+  # owns that process and will stop/restart it, so the port is ours,
+  # not a clash (proven 2026-12-05: v0.2.2 kept :2020 and then
+  # rejected it as "already in use" because the running x-ui held it;
+  # the sub-port check also ping-ponged 2097<->2098 by treating x-ui's
+  # own sub port as taken).
+  local port="$1" owner
+  if ss -tlnp 2>/dev/null | grep ":$port " | grep -q '"x-ui"'; then return 0; fi
+  owner=$(port_owner "$port")
+  case "$owner" in
+    *'users:(("'*) return 1 ;;  # an identifiable process, not x-ui
+  esac
+  [ -n "${EXISTING_PANEL_PORT:-}" ] && [ "$port" = "$EXISTING_PANEL_PORT" ] && return 0
+  [ -n "${EXISTING_SUB_PORT:-}" ] && [ "$port" = "$EXISTING_SUB_PORT" ] && return 0
+  return 1
+}
+
 first_free_port() {
   # first_free_port <start> <end> — prints the first free TCP port in range.
   local p
@@ -91,6 +113,19 @@ require_port_free() {
   # require_port_free <port> <what> — stop with the remedy when taken.
   local port="$1" what="$2" owner
   if port_free "$port"; then return 0; fi
+  owner=$(port_owner "$port")
+  fail "port $port ($what) is already in use: ${owner:-unknown process}"
+  fail "free it first, or re-run with a different port — nothing was changed"
+  return 1
+}
+
+require_port_free_or_xui() {
+  # require_port_free_or_xui <port> <what> — like require_port_free,
+  # but a port held by the x-ui process itself is ours: the installer
+  # owns that process and will stop/restart it. Only fails when
+  # something other than x-ui holds the port, naming the owner.
+  local port="$1" what="$2" owner
+  if port_free "$port" || port_held_by_xui "$port"; then return 0; fi
   owner=$(port_owner "$port")
   fail "port $port ($what) is already in use: ${owner:-unknown process}"
   fail "free it first, or re-run with a different port — nothing was changed"
@@ -287,7 +322,6 @@ detect_existing_xui() {
   EXISTING_SUB_PORT=$(db_sub_port)
   if [ -n "$EXISTING_PANEL_PORT" ] || [ -n "$EXISTING_SUB_PORT" ]; then
     info "existing 3x-ui found: panel on :${EXISTING_PANEL_PORT:-?}, subscription on :${EXISTING_SUB_PORT:-?}"
-    info "the upstream installer keeps an existing install's panel port — press Enter to keep these ports"
   fi
   return 0
 }
@@ -315,13 +349,38 @@ reset_panel_credentials() {
   return 0
 }
 
+panel_scheme() {
+  # panel_scheme <port> — prints "http" or "https": the scheme the panel
+  # on 127.0.0.1:<port> actually answers on. A pre-existing install may
+  # have SSL configured, so its panel serves HTTPS only (proven live
+  # 2026-12-05: "Web server running HTTPS on [::]:2020" while every
+  # panel call used plain http:// and got nothing; on a fresh install
+  # with XUI_SSL_MODE=none the panel is plain HTTP).
+  # Probes plain http first, then https with -k (the panel cert is
+  # self-signed). Prints nothing and returns 1 when neither answers.
+  local port="$1" code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null || echo "000")
+  case "$code" in [1-9][0-9][0-9]) printf 'http'; return 0 ;; esac
+  code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 2 "https://127.0.0.1:$port/" 2>/dev/null || echo "000")
+  case "$code" in [1-9][0-9][0-9]) printf 'https'; return 0 ;; esac
+  return 1
+}
+
+panel_url() {
+  # panel_url <path> — prints the panel base URL with the detected
+  # scheme (PANEL_SCHEME, default http). Use for every panel call so
+  # an HTTPS-only panel (pre-existing install with SSL) works.
+  printf '%s://127.0.0.1:%s%s' "${PANEL_SCHEME:-http}" "$PANEL_PORT" "$1"
+}
+
 wait_panel() {
-  # wait_panel <port> [tries] — true once the panel answers HTTP on
-  # 127.0.0.1. Any HTTP status counts; only "no answer" fails.
-  local port="$1" tries="${2:-10}" i code
+  # wait_panel <port> [tries] — true once the panel answers on
+  # 127.0.0.1:<port>, over http or https (see panel_scheme). Sets the
+  # global PANEL_SCHEME to the working scheme. Any HTTP status counts;
+  # only "no answer" on either scheme fails.
+  local port="$1" tries="${2:-10}" i scheme
   for i in $(seq 1 "$tries"); do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$port/" 2>/dev/null || echo "000")
-    case "$code" in [0-9][0-9][0-9]) return 0 ;; esac
+    scheme=$(panel_scheme "$port") && { PANEL_SCHEME="$scheme"; return 0; }
     sleep 1
   done
   return 1
@@ -424,7 +483,7 @@ panel_login() {
   CSRF_TOKEN=""
   rm -f "$COOKIE_JAR"
   csrf_resp=$(curl -sk -c "$COOKIE_JAR" \
-    "http://127.0.0.1:$PANEL_PORT/$base/csrf-token" 2>/dev/null || true)
+    "$(panel_url "/$base/csrf-token")" 2>/dev/null || true)
   token=$(parse_csrf_token "$csrf_resp")
   [ -n "$token" ] || return 1
   CSRF_TOKEN="$token"
@@ -432,12 +491,12 @@ panel_login() {
   code=$(curl -sk -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF_TOKEN" \
     --data "$body" \
-    "http://127.0.0.1:$PANEL_PORT/$base/login" 2>/dev/null || echo "000")
+    "$(panel_url "/$base/login")" 2>/dev/null || echo "000")
   [ "$code" = "200" ] && [ -s "$COOKIE_JAR" ] && grep -q '"success"[[:space:]]*:[[:space:]]*true' "$D/.login.out" || return 1
   # The session changes on login: mint a fresh token for later API calls.
   # The pre-login token is not valid for them (proven on a live panel).
   csrf_resp=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
-    "http://127.0.0.1:$PANEL_PORT/$base/csrf-token" 2>/dev/null || true)
+    "$(panel_url "/$base/csrf-token")" 2>/dev/null || true)
   token=$(parse_csrf_token "$csrf_resp")
   [ -n "$token" ] && CSRF_TOKEN="$token"
   return 0
@@ -447,7 +506,7 @@ panel_list_ok() {
   local base="$1" path out
   for path in "panel/api/inbounds/list" "panel/inbound/list"; do
     out=$(curl -sk -b "$COOKIE_JAR" \
-      "http://127.0.0.1:$PANEL_PORT/$base/$path" 2>/dev/null || true)
+      "$(panel_url "/$base/$path")" 2>/dev/null || true)
     if printf '%s' "$out" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
       PANEL_API_BASE="$base/${path%/list}"
       return 0
@@ -470,6 +529,9 @@ panel_detect() {
   # not blindly the file's: on a re-install the upstream installer keeps
   # the old webPort while the file may hold the requested one.
   PANEL_PORT=${PANEL_PORT:-$XUI_PANEL_PORT}; WEBPATH=$XUI_WEB_BASE_PATH
+  # The panel may serve HTTPS only (pre-existing install with SSL):
+  # detect the scheme here when wait_panel did not already set it.
+  [ -n "${PANEL_SCHEME:-}" ] || PANEL_SCHEME=$(panel_scheme "$PANEL_PORT" || echo "http")
   for base in "$WEBPATH" "managepanel"; do
     if panel_login "$base" && panel_list_ok "$base"; then
       info "panel API found at /$PANEL_API_BASE"
@@ -486,7 +548,7 @@ panel_api_post() {
   curl -sk -b "$COOKIE_JAR" -H 'Content-Type: application/json' \
     -H "X-CSRF-Token: $CSRF_TOKEN" \
     -X POST --data @"$2" \
-    "http://127.0.0.1:$PANEL_PORT/$PANEL_API_BASE/$1" 2>/dev/null
+    "$(panel_url "/$PANEL_API_BASE/$1")" 2>/dev/null
 }
 
 build_inbound_payload() {
@@ -635,19 +697,27 @@ print("%s\t%s\t%s\t%s" % (best[1], best[0], best[2], best[3]))
 }
 
 build_tunnel_config_json() {
-  # build_tunnel_config_json <xhttp-host> <xhttp-port> <panel-host> <panel-port>
+  # build_tunnel_config_json <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme]
   # Prints the full PUT body for the tunnel config: both hostnames plus the
   # http_status:404 catch-all. The ingress PUT replaces the WHOLE config,
-  # so the list must always be complete.
+  # so the list must always be complete. The panel scheme is http unless
+  # the panel serves HTTPS only (pre-existing install with SSL): then the
+  # panel rule uses https:// with noTLSVerify (the panel cert is
+  # self-signed, cloudflared must not verify it) — otherwise the panel
+  # URL through the tunnel 502s.
   python3 -c 'import json,sys
 xh, xp, ph, pp = sys.argv[1:5]
+ps = sys.argv[5] if len(sys.argv) > 5 else "http"
+panel = {"hostname": ph, "service": "%s://127.0.0.1:%s" % (ps, pp)}
+if ps == "https":
+    panel["originRequest"] = {"noTLSVerify": True}
 cfg = {"config": {"ingress": [
     {"hostname": xh, "service": "http://127.0.0.1:%s" % xp},
-    {"hostname": ph, "service": "http://127.0.0.1:%s" % pp},
+    panel,
     {"service": "http_status:404"},
 ], "warp-routing": {"enabled": False}}}
 print(json.dumps(cfg))
-' "$1" "$2" "$3" "$4"
+' "$1" "$2" "$3" "$4" "${5:-http}"
 }
 
 dns_record_json() {
@@ -668,10 +738,10 @@ cf_tunnel_exists() {
 }
 
 cf_set_ingress() {
-  # cf_set_ingress <account-id> <tunnel-id> <xhttp-host> <xhttp-port> <panel-host> <panel-port>
+  # cf_set_ingress <account-id> <tunnel-id> <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme]
   local account="$1" tunnel="$2"
   cf_call PUT "/accounts/$account/cfd_tunnel/$tunnel/configurations" \
-    "$(build_tunnel_config_json "$3" "$4" "$5" "$6")" >/dev/null
+    "$(build_tunnel_config_json "$3" "$4" "$5" "$6" "${7:-http}")" >/dev/null
 }
 
 cf_tunnel_token() {
@@ -798,7 +868,7 @@ print_summary() {
   if [ -n "${PANEL_HOST:-}" ] && tunnel_is_up; then
     url="https://$PANEL_HOST/$base/"
   else
-    url="http://<server-ip>:${PANEL_PORT:-2053}/$base/"
+    url="${PANEL_SCHEME:-http}://<server-ip>:${PANEL_PORT:-2053}/$base/"
   fi
   echo
   echo "=================================================="
@@ -933,7 +1003,12 @@ cmd_install() {
   # (proven 2026-12-05: a re-run asked for :2010, the panel stayed on
   # its old :2020 and the install aborted checking :2010). Show the
   # existing ports first; the existing panel port becomes the default,
-  # and a stale preset from an earlier run never overrides it.
+  # and a stale preset from an earlier run never overrides it. A port
+  # held by the x-ui process itself is ours, not a clash: the
+  # installer stops/restarts that process (proven 2026-12-05: v0.2.2
+  # kept :2020 and then rejected it as "already in use" because the
+  # running x-ui held it; the sub-port check ping-ponged 2097<->2098
+  # the same way). Only a port held by something else stops the install.
   detect_existing_xui
   local panel_default="2053"
   [ -n "$EXISTING_PANEL_PORT" ] && panel_default="$EXISTING_PANEL_PORT"
@@ -941,14 +1016,20 @@ cmd_install() {
     info "existing 3x-ui panel is on :$EXISTING_PANEL_PORT, not :$PANEL_PORT — keeping the existing port"
     PANEL_PORT="$EXISTING_PANEL_PORT"
   fi
+  # The "press Enter" hint only when a prompt really follows: with a
+  # preset (or the override above) ask_port does not ask at all, and
+  # v0.2.2 printed the hint and then never waited for input.
+  if [ -z "${PANEL_PORT:-}" ] && [ -n "$EXISTING_PANEL_PORT" ]; then
+    info "the upstream installer keeps an existing install's panel port — press Enter to keep :$EXISTING_PANEL_PORT"
+  fi
   local xhttp_default
   ask_port PANEL_PORT "Panel port" "$panel_default" || return 1
   xhttp_default=$(first_free_port 13088 13099 || echo "")
   [ -n "$xhttp_default" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
   ask_port XHTTP_PORT "XHTTP port" "$xhttp_default" || return 1
-  require_port_free "$PANEL_PORT" "3x-ui panel" || return 1
+  require_port_free_or_xui "$PANEL_PORT" "3x-ui panel" || return 1
   SUB_PORT=${SUB_PORT:-$(db_sub_port)}
-  if [ -n "$SUB_PORT" ] && port_free "$SUB_PORT"; then
+  if [ -n "$SUB_PORT" ] && { port_free "$SUB_PORT" || port_held_by_xui "$SUB_PORT"; }; then
     info "keeping subscription port $SUB_PORT (already in the 3x-ui DB)"
   else
     [ -n "$SUB_PORT" ] && warn "subscription port $SUB_PORT is taken ($(port_owner "$SUB_PORT")) — picking a free one"
@@ -1041,6 +1122,21 @@ cmd_install() {
   fi
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
   wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
+  save_state
+  # The panel may serve HTTPS only (pre-existing install with SSL):
+  # the tunnel origin must match, or the panel URL through the tunnel
+  # 502s. Re-PUT the ingress with the detected scheme when it is https.
+  if [ "${PANEL_SCHEME:-http}" = "https" ]; then
+    if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "https"; then
+        info "tunnel ingress updated: $PANEL_HOST -> https://127.0.0.1:$PANEL_PORT (panel serves HTTPS only)"
+      else
+        warn "could not update the tunnel ingress for the panel scheme — set the panel public hostname to https://127.0.0.1:$PANEL_PORT with No TLS Verify in the dashboard"
+      fi
+    elif [ "$CF_MODE" = "manual" ]; then
+      warn "panel serves HTTPS only — set the panel public hostname to https://127.0.0.1:$PANEL_PORT with No TLS Verify in the dashboard"
+    fi
+  fi
 
   # --- 6. VLESS identity for the XHTTP inbound. Plain VLESS only (see
   # build_inbound_payload): the phone-proven config has no ML-KEM.
@@ -1149,7 +1245,8 @@ cmd_status() {
   check() { if [ "$2" = "0" ]; then echo "PASS $1"; else echo "FAIL $1"; fail_count=$((fail_count+1)); fi; }
   systemctl is-active --quiet x-ui.service 2>/dev/null; check "3x-ui panel service" "$?"
   if [ -n "${PANEL_PORT:-}" ]; then
-    curl -sk --max-time 5 -o /dev/null "http://127.0.0.1:$PANEL_PORT/" 2>/dev/null; check "panel answers on 127.0.0.1:$PANEL_PORT" "$?"
+    [ -n "${PANEL_SCHEME:-}" ] || PANEL_SCHEME=$(panel_scheme "$PANEL_PORT" || echo "http")
+    curl -sk --max-time 5 -o /dev/null "$(panel_url "/")" 2>/dev/null; check "panel answers on 127.0.0.1:$PANEL_PORT" "$?"
   fi
   if [ -n "${XHTTP_PORT:-}" ]; then
     ss -tln 2>/dev/null | grep -q ":$XHTTP_PORT "; check "XHTTP inbound listening on $XHTTP_PORT" "$?"

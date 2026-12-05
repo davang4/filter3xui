@@ -2,9 +2,13 @@
 
 ## `install` stops: "port 2053 is already in use"
 
-Something else holds the panel port. The installer names the process.
-Free the port, or edit the port in `~/filter3xui/state.env` (PANEL_PORT)
-and re-run. The installer never kills anything by itself.
+Something other than x-ui holds the panel port. The installer names
+the process. Free the port, or edit the port in
+`~/filter3xui/state.env` (PANEL_PORT) and re-run. The installer never
+kills anything by itself. (Since v0.2.3 a port held by the x-ui
+process itself is accepted — the installer stops/restarts that
+process — so this error can no longer be triggered by the panel's
+own port.)
 
 ## `install` stops: "3x-ui panel did not come up on :<port>"
 
@@ -13,9 +17,13 @@ upstream installer keeps an existing install's panel port (webPort)
 instead of applying the requested one. Since v0.2.2 the installer
 detects the existing install first, prints its real panel port, and
 uses that port for the wait, the tunnel ingress and the summary — so
-re-running the install picks the right port by itself. If you still
-see this, run `sudo filter3xui status` (the command is installed
-before the panel wait since v0.2.2) and check the journal:
+re-running the install picks the right port by itself. Since v0.2.3
+it also detects whether the panel serves HTTP or HTTPS (a
+pre-existing install with SSL serves HTTPS only) and uses the right
+scheme for the wait and the API calls; for an HTTPS-only panel the
+tunnel ingress is updated to https:// with No TLS Verify. If you
+still see this, run `sudo filter3xui status` (the command is
+installed before the panel wait since v0.2.2) and check the journal:
 `journalctl -u x-ui --no-pager -n 50` — the line "Web server running
 HTTPS on [::]:<port>" tells you the real port.
 
@@ -23,7 +31,9 @@ HTTPS on [::]:<port>" tells you the real port.
 
 Outdated: the installer (v0.1.3+) picks a free subscription port
 automatically (first free in 2097–2120) and writes it into the 3x-ui DB
-before the first start. If you still see this, the DB port and the
+before the first start. Since v0.2.3 it also keeps the subscription
+port the running x-ui already holds instead of bumping it to the next
+free one on every re-run. If you still see this, the DB port and the
 running port disagree — re-run the one-line install: it keeps the
 database and panel credentials, moves the subscription port, and
 restarts.

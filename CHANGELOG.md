@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.3 — 2026-12-05
+
+- FIX: the port check rejected x-ui's own ports. v0.2.2 correctly
+  detected the existing panel on :2020 and kept that port, then its
+  own check aborted with "port 2020 is already in use" because the
+  running x-ui held it. Port checks now exempt x-ui's own ports: a
+  port whose listener is the x-ui process (or one of the existing
+  install's panel/sub ports from the DB, when no other process is
+  identifiably holding it) is ours — the installer stops/restarts
+  that process. Only a port held by something else (e.g. s-ui) stops
+  the install, naming the owner. The same exemption stops the
+  subscription port ping-ponging (2097 -> 2098 -> 2097) between runs.
+  Also fixed: the "press Enter to keep these ports" hint now only
+  prints when a prompt really follows — with a preset, ask_port does
+  not ask at all, and v0.2.2 printed the hint and never waited.
+- FIX: an HTTPS-only panel (pre-existing install with SSL) broke every
+  panel call. An existing install with SSL serves HTTPS only ("Web
+  server running HTTPS on [::]:2020") while the installer curled plain
+  http://, so wait_panel always got 000 and the install aborted even
+  with x-ui stopped first. The installer now detects the panel scheme
+  (panel_scheme: http first, then https with -k) and uses it for
+  wait_panel, the CSRF/login/API calls and the status check, and the
+  tunnel ingress uses https:// with noTLSVerify for such a panel so
+  the panel URL through the tunnel does not 502.
+
 ## 0.2.2 — 2026-12-05
 
 - FIX: the panel-port mismatch that broke a real v0.2.1 install. The

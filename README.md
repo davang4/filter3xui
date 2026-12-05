@@ -55,7 +55,9 @@ order:
 5. **Panel port** (default 2053) and **XHTTP port** (default: first
    free port in 13088–13099). If a 3x-ui is already on the server, the
    installer shows its real panel port first and keeps it — the
-   upstream installer ignores a different requested port.
+   upstream installer ignores a different requested port. A port held
+   by the x-ui process itself is accepted (the installer stops and
+   restarts it); only a port held by something else stops the install.
 
 Everything else is generated: the VLESS UUID, the panel credentials
 (upstream installer), the subscription port (a free one — see below).

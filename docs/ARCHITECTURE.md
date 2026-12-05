@@ -29,7 +29,12 @@ is already on the server, the installer first reads its real panel +
 subscription ports from its DB and prints them; the existing panel
 port becomes the prompt default and a stale preset from an earlier run
 never overrides it — the upstream installer keeps an existing
-install's panel port and ignores a different requested one.
+install's panel port and ignores a different requested one. Port
+checks exempt the x-ui process's own ports: a port held by x-ui (or
+one of the existing install's panel/sub ports from the DB, when no
+other process is identifiably holding it) is ours, so a re-run keeps
+the existing panel and subscription ports instead of rejecting or
+bumping them.
 
 With the API token it then, by API:
 
@@ -56,11 +61,15 @@ right after the pre-change snapshot, so a later abort still leaves
 `filter3xui status` / `show` usable), fixes the subscription port and
 the DB credentials, reads the actual panel port back from the DB and
 uses it for everything downstream — the wait, the tunnel ingress
-(re-applied by API when it changed), and the summary — waits for the
-panel to answer HTTP, creates the VLESS-XHTTP inbound through the
-panel API, reads the stored inbound back from the panel DB and prints
-its decryption + mode, starts cloudflared, and prints the final
-summary: panel URL, username, password, and the client config link.
+(re-applied by API when it changed), and the summary — detects
+whether the panel serves HTTP or HTTPS (a pre-existing install with
+SSL serves HTTPS only) and uses that scheme for the wait, the panel
+API calls and the status check, updating the tunnel ingress to
+https:// with No TLS Verify when the panel is HTTPS-only, creates
+the VLESS-XHTTP inbound through the panel API, reads the stored
+inbound back from the panel DB and prints its decryption + mode,
+starts cloudflared, and prints the final summary: panel URL,
+username, password, and the client config link.
 `show` prints the same summary.
 
 ## Components on the server

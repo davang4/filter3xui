@@ -471,6 +471,202 @@ else
   bad "filter3xui command is installed before wait_panel (self=$SELF_LINE count=$SELF_COUNT wait=$WAIT_LINE)"
 fi
 
+# 21. Port checks exempt x-ui's own ports (v0.2.3): a port held by the
+# x-ui process is ours, not a clash; a port held by anything else still
+# stops the install with the owner named. A fake `ss` prints canned
+# listeners; the real `ss` is restored afterwards.
+FAKE_SS_FILE=/tmp/f3x-ss-listeners
+ss() { cat "$FAKE_SS_FILE" 2>/dev/null || true; }
+export EXISTING_PANEL_PORT=2020 EXISTING_SUB_PORT=2097
+cat > "$FAKE_SS_FILE" <<'SHEOF'
+LISTEN 0 65535 [::]:2020 [::]:* users:(("x-ui",pid=1215627,fd=10))
+LISTEN 0 65535 127.0.0.1:2095 0.0.0.0:* users:(("sui",pid=131496,fd=10))
+LISTEN 0 65535 *:2097 *:* users:(("x-ui",pid=1213406,fd=11))
+SHEOF
+if port_held_by_xui 2020; then ok "port held by x-ui itself is ours (panel)"; else bad "port held by x-ui itself is ours (panel)"; fi
+if port_held_by_xui 2097; then ok "port held by x-ui itself is ours (sub)"; else bad "port held by x-ui itself is ours (sub)"; fi
+if port_held_by_xui 2095; then bad "port held by another process is not ours"; else ok "port held by another process is not ours"; fi
+if require_port_free_or_xui 2020 "3x-ui panel" 2>/dev/null; then ok "panel port held by x-ui passes the check"; else bad "panel port held by x-ui passes the check"; fi
+if require_port_free_or_xui 2095 "3x-ui panel" 2>/tmp/f3x-err.out; then
+  bad "panel port held by another process must fail"
+else
+  ERR_OUT=$(cat /tmp/f3x-err.out)
+  case "$ERR_OUT" in *'already in use'*'sui'*) ok "panel port held by another process fails naming the owner" ;; *) bad "panel port held by another process fails naming the owner (got [$ERR_OUT])" ;; esac
+fi
+if require_port_free 2020 "XHTTP inbound" 2>/dev/null; then bad "strict require_port_free must still reject an x-ui-held port"; else ok "strict require_port_free still rejects an x-ui-held port"; fi
+# The subscription-port keep logic: x-ui's own sub port is kept, not bumped.
+SUB_PORT=2097
+if [ -n "$SUB_PORT" ] && { port_free "$SUB_PORT" || port_held_by_xui "$SUB_PORT"; }; then
+  ok "subscription port held by x-ui is kept, not bumped"
+else
+  bad "subscription port held by x-ui is kept, not bumped"
+fi
+# ... and a sub port held by another process is NOT kept.
+cat > "$FAKE_SS_FILE" <<'SHEOF'
+LISTEN 0 65535 *:2097 *:* users:(("sui",pid=131496,fd=11))
+SHEOF
+if port_held_by_xui 2097; then bad "sub port held by another process is not ours"; else ok "sub port held by another process is not ours"; fi
+if [ -n "$SUB_PORT" ] && { port_free "$SUB_PORT" || port_held_by_xui "$SUB_PORT"; }; then
+  bad "subscription port held by another process must not be kept"
+else
+  ok "subscription port held by another process is not kept"
+fi
+# DB fallback: a listener with no identifiable process is ours only when
+# the port is one of the existing install's panel/sub ports.
+cat > "$FAKE_SS_FILE" <<'SHEOF'
+LISTEN 0 65535 [::]:2020 [::]:*
+SHEOF
+if port_held_by_xui 2020; then ok "unidentifiable listener on a DB port is ours"; else bad "unidentifiable listener on a DB port is ours"; fi
+unset EXISTING_PANEL_PORT EXISTING_SUB_PORT
+if port_held_by_xui 2020; then bad "unidentifiable listener is not ours without a DB port"; else ok "unidentifiable listener is not ours without a DB port"; fi
+export EXISTING_PANEL_PORT=2020 EXISTING_SUB_PORT=2097
+cat > "$FAKE_SS_FILE" <<'SHEOF'
+LISTEN 0 65535 [::]:2020 [::]:* users:(("sui",pid=131496,fd=10))
+SHEOF
+if port_held_by_xui 2020; then bad "identifiable other process wins over the DB port"; else ok "identifiable other process wins over the DB port"; fi
+unset -f ss
+unset EXISTING_PANEL_PORT EXISTING_SUB_PORT SUB_PORT
+# The "press Enter" hint must not appear when no prompt follows:
+# detect_existing_xui only reports the ports; the hint lives where the
+# prompt really happens.
+export XUI_DB=/tmp/f3x-panel.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("webPort","2020")); db.execute("INSERT INTO settings VALUES(?,?)", ("subPort","2096")); db.commit()'
+detect_existing_xui > /tmp/f3x-detect2.out
+OUT=$(cat /tmp/f3x-detect2.out)
+if case "$OUT" in *'press Enter'*) false ;; *) true ;; esac; then
+  ok "detect_existing_xui does not promise a prompt it never shows"
+else
+  bad "detect_existing_xui does not promise a prompt it never shows (got [$OUT])"
+fi
+rm -f "$XUI_DB"
+unset XUI_DB
+# A preset port means ask_port never prompts (so the hint must be conditional).
+PORT_TEST="2020"
+ask_port PORT_TEST "Port" "2053" </dev/null
+[ "${PORT_TEST:-}" = "2020" ] && ok "ask_port keeps a valid preset without prompting" || bad "ask_port keeps a valid preset without prompting (got [${PORT_TEST:-}])"
+unset PORT_TEST
+
+# 22. Panel scheme detection (v0.2.3): an HTTPS-only panel (pre-existing
+# install with SSL) must be detected and used for every panel call.
+# An HTTPS stub panel (self-signed cert) + the plain-HTTP stub.
+openssl req -x509 -newkey rsa:2048 -keyout /tmp/f3x-key.pem -out /tmp/f3x-cert.pem -days 1 -nodes -subj "/CN=127.0.0.1" >/dev/null 2>&1
+cat > /tmp/f3x-stub-https.py <<'PYEOF'
+import json, ssl
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+    def do_GET(self):
+        if self.path.endswith('/csrf-token'):
+            token = 'POSTLOGIN' if 'session=AUTH' in self.headers.get('Cookie', '') else 'PRELOGIN'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            if 'session=AUTH' not in self.headers.get('Cookie', ''):
+                self.send_header('Set-Cookie', 'session=FAKESESSION; Path=/')
+            self.end_headers()
+            self.wfile.write(('{"success":true,"msg":"","obj":"%s"}' % token).encode())
+        elif self.path.endswith('/panel/api/inbounds/list'):
+            if 'session=AUTH' in self.headers.get('Cookie', ''):
+                self._json(200, {"success": True, "msg": "", "obj": []})
+            else:
+                self.send_response(401); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        ln = int(self.headers.get('Content-Length', '0'))
+        raw = self.rfile.read(ln)
+        if self.path.endswith('/login'):
+            ok = (self.headers.get('Content-Type', '').startswith('application/json')
+                  and self.headers.get('X-CSRF-Token') == 'PRELOGIN')
+            try:
+                d = json.loads(raw)
+                ok = ok and d.get('username') == 'admin' and d.get('password') == 's3cret!' and d.get('twoFactorCode') == ''
+            except Exception:
+                ok = False
+            if ok:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Set-Cookie', 'session=AUTH; Path=/')
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"msg":"","obj":null}')
+            else:
+                self._json(400, {"success": False, "msg": "bad login", "obj": None})
+        elif self.path.endswith('/panel/api/inbounds/add'):
+            if (self.headers.get('X-CSRF-Token') == 'POSTLOGIN'
+                    and 'session=AUTH' in self.headers.get('Cookie', '')):
+                self._json(200, {"success": True, "msg": "", "obj": {"id": 1}})
+            else:
+                self.send_response(403); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *a):
+        pass
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain('/tmp/f3x-cert.pem', '/tmp/f3x-key.pem')
+srv = HTTPServer(('127.0.0.1', 18095), H)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PYEOF
+mkdir -p /tmp/f3x-panel-https
+D=/tmp/f3x-panel-https
+python3 /tmp/f3x-stub-https.py >/dev/null 2>&1 &
+HTTPS_PID=$!
+python3 /tmp/f3x-stub.py >/dev/null 2>&1 &
+STUB2_PID=$!
+sleep 1
+# panel_scheme: https-only stub -> https, plain stub -> http, dead port -> fail.
+[ "$(panel_scheme 18095)" = "https" ] && ok "panel_scheme detects an HTTPS-only panel" || bad "panel_scheme detects an HTTPS-only panel (got [$(panel_scheme 18095)])"
+[ "$(panel_scheme 18097)" = "http" ] && ok "panel_scheme detects a plain HTTP panel" || bad "panel_scheme detects a plain HTTP panel (got [$(panel_scheme 18097)])"
+if panel_scheme 18094 >/dev/null 2>&1; then bad "panel_scheme must fail when nothing answers"; else ok "panel_scheme fails when nothing answers"; fi
+# wait_panel sets PANEL_SCHEME from the probe.
+PANEL_SCHEME=""
+if wait_panel 18095 3 && [ "${PANEL_SCHEME:-}" = "https" ]; then ok "wait_panel sets PANEL_SCHEME=https on an HTTPS-only panel"; else bad "wait_panel sets PANEL_SCHEME=https on an HTTPS-only panel (PANEL_SCHEME=[${PANEL_SCHEME:-}])"; fi
+PANEL_SCHEME=""
+if wait_panel 18097 3 && [ "${PANEL_SCHEME:-}" = "http" ]; then ok "wait_panel sets PANEL_SCHEME=http on a plain panel"; else bad "wait_panel sets PANEL_SCHEME=http on a plain panel (PANEL_SCHEME=[${PANEL_SCHEME:-}])"; fi
+if wait_panel 18094 2; then bad "wait_panel must fail when nothing answers"; else ok "wait_panel fails when nothing answers"; fi
+# panel_detect + API calls work against the HTTPS-only stub (proves every
+# panel call uses the detected scheme, not plain http).
+printf 'XUI_USERNAME=admin\nXUI_PASSWORD=s3cret!\nXUI_PANEL_PORT=18095\nXUI_WEB_BASE_PATH=testbase\n' > /tmp/f3x-result-https.env
+export XUI_RESULT=/tmp/f3x-result-https.env
+export PANEL_PORT=18095 PANEL_USER=admin PANEL_PASS='s3cret!'
+PANEL_SCHEME=""
+D=/tmp/f3x-panel-https
+if panel_detect; then ok "panel_detect logs in to an HTTPS-only panel"; else bad "panel_detect logs in to an HTTPS-only panel"; fi
+echo '{}' > /tmp/f3x-add-https.json
+RESP=$(panel_api_post "add" /tmp/f3x-add-https.json)
+case "$RESP" in *'"success":true'*|*'"success": true'*) ok "panel api post works over https" ;; *) bad "panel api post works over https (got $RESP)" ;; esac
+unset XUI_RESULT
+kill $HTTPS_PID $STUB2_PID 2>/dev/null; wait $HTTPS_PID $STUB2_PID 2>/dev/null
+unset PANEL_PORT PANEL_USER PANEL_PASS PANEL_SCHEME
+# panel_url builds the URL from the detected scheme.
+export PANEL_PORT=2020 PANEL_SCHEME=https
+[ "$(panel_url "/x")" = "https://127.0.0.1:2020/x" ] && ok "panel_url uses https when detected" || bad "panel_url uses https when detected (got [$(panel_url "/x")])"
+unset PANEL_SCHEME
+[ "$(panel_url "/x")" = "http://127.0.0.1:2020/x" ] && ok "panel_url defaults to http" || bad "panel_url defaults to http (got [$(panel_url "/x")])"
+unset PANEL_PORT
+# Ingress JSON: https panel rule carries noTLSVerify; http default unchanged.
+if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2020 https > /tmp/f3x-ingress-https.json \
+  && python3 -c '
+import json
+d = json.load(open("/tmp/f3x-ingress-https.json"))
+ing = d["config"]["ingress"]
+assert len(ing) == 3, ing
+assert ing[0] == {"hostname": "vpn.example.com", "service": "http://127.0.0.1:13088"}, ing[0]
+assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "https://127.0.0.1:2020", "originRequest": {"noTLSVerify": True}}, ing[1]
+assert ing[2] == {"service": "http_status:404"}, ing[2]
+'; then ok "ingress JSON uses https + noTLSVerify for an HTTPS-only panel"; else bad "ingress JSON uses https + noTLSVerify for an HTTPS-only panel"; fi
+if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2053 > /tmp/f3x-ingress-http.json \
+  && python3 -c '
+import json
+d = json.load(open("/tmp/f3x-ingress-http.json"))
+ing = d["config"]["ingress"]
+assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "http://127.0.0.1:2053"}, ing[1]
+'; then ok "ingress JSON stays plain http by default"; else bad "ingress JSON stays plain http by default"; fi
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
