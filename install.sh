@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.1"
+FILTER3XUI_VERSION="0.2.2"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -55,6 +55,7 @@ save_state() {
     printf 'TUNNEL_HOST=%s\n' "${TUNNEL_HOST:-}"
     printf 'TUNNEL_NAME=%s\n' "${TUNNEL_NAME:-filter3xui}"
     printf 'TUNNEL_ID=%s\n' "${TUNNEL_ID:-}"
+    printf 'CF_ACCOUNT_ID=%s\n' "${CF_ACCOUNT_ID:-}"
     printf 'CF_MODE=%s\n' "${CF_MODE:-none}"
     printf 'VLESS_UUID=%s\n' "${VLESS_UUID:-}"
     printf 'VLESS_ENKEY=%s\n' "${VLESS_ENKEY:-}"
@@ -197,6 +198,47 @@ except Exception:
 PYEOF
 }
 
+db_panel_port() {
+  # Prints the panel port stored in the 3x-ui DB (webPort), or nothing.
+  # Same value shapes as db_sub_port: plain digits or a JSON string/dict.
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT value FROM settings WHERE key='webPort'").fetchone()
+    if row and row[0] is not None:
+        v = row[0]
+        try:
+            j = json.loads(v)
+            if isinstance(j, dict):
+                print(j.get("webPort", ""))
+            else:
+                print(j)
+        except Exception:
+            print(v)
+except Exception:
+    pass
+PYEOF
+}
+
+effective_panel_port() {
+  # effective_panel_port <requested-port> — prints the panel port the
+  # panel is actually on: the webPort stored in the 3x-ui DB when it is
+  # a valid port number, otherwise the requested port. The upstream
+  # installer keeps an existing install's webPort instead of applying
+  # the requested one (proven 2026-12-05: asked for :2010, the panel
+  # stayed on its old :2020 and the install aborted checking :2010).
+  local requested="$1" actual
+  actual=$(db_panel_port)
+  case "$actual" in
+    ''|*[!0-9]*) printf '%s' "$requested" ;;
+    *)
+      if [ "$actual" -ge 1 ] && [ "$actual" -le 65535 ] 2>/dev/null; then printf '%s' "$actual"; else printf '%s' "$requested"; fi
+      ;;
+  esac
+}
+
 set_db_sub_port() {
   # set_db_sub_port <port> — writes the subscription port into the 3x-ui
   # DB, keeping the stored value's shape (plain digits or JSON string).
@@ -228,6 +270,26 @@ else:
 db.commit()
 PYEOF
   [ "$?" -eq 0 ] || { fail "could not write the subscription port to the 3x-ui DB"; return 1; }
+}
+
+detect_existing_xui() {
+  # detect_existing_xui — when a 3x-ui is already on this server, print
+  # the panel + subscription ports it is actually using, from its DB.
+  # The upstream installer keeps an existing install's panel port
+  # (webPort) instead of applying the requested one, so the user must
+  # see these values before answering the port prompts. Sets
+  # EXISTING_PANEL_PORT / EXISTING_SUB_PORT (empty when no install).
+  EXISTING_PANEL_PORT=""; EXISTING_SUB_PORT=""
+  if [ ! -f "$XUI_DB" ] && ! systemctl is-active --quiet x-ui.service 2>/dev/null; then
+    return 0
+  fi
+  EXISTING_PANEL_PORT=$(db_panel_port)
+  EXISTING_SUB_PORT=$(db_sub_port)
+  if [ -n "$EXISTING_PANEL_PORT" ] || [ -n "$EXISTING_SUB_PORT" ]; then
+    info "existing 3x-ui found: panel on :${EXISTING_PANEL_PORT:-?}, subscription on :${EXISTING_SUB_PORT:-?}"
+    info "the upstream installer keeps an existing install's panel port — press Enter to keep these ports"
+  fi
+  return 0
 }
 
 reset_panel_credentials() {
@@ -404,7 +466,10 @@ panel_detect() {
   # shellcheck disable=SC1090
   . "$XUI_RESULT"
   PANEL_USER=$XUI_USERNAME; PANEL_PASS=$XUI_PASSWORD
-  PANEL_PORT=$XUI_PANEL_PORT; WEBPATH=$XUI_WEB_BASE_PATH
+  # The panel port is the one the install already proved (from state),
+  # not blindly the file's: on a re-install the upstream installer keeps
+  # the old webPort while the file may hold the requested one.
+  PANEL_PORT=${PANEL_PORT:-$XUI_PANEL_PORT}; WEBPATH=$XUI_WEB_BASE_PATH
   for base in "$WEBPATH" "managepanel"; do
     if panel_login "$base" && panel_list_ok "$base"; then
       info "panel API found at /$PANEL_API_BASE"
@@ -666,6 +731,7 @@ cf_setup_all() {
   local panel_zone_id panel_zone_name pinfo
   zone_info=$(cf_find_zone "$TUNNEL_HOST") || { fail "no zone on this Cloudflare account matches $TUNNEL_HOST — the domain must be on the account the API token belongs to"; return 1; }
   IFS=$'\t' read -r zone_id zone_name account_id account_name <<< "$zone_info"
+  CF_ACCOUNT_ID="$account_id"
   info "zone: $zone_name (account: ${account_name:-$account_id})"
   case "$PANEL_HOST" in
     "$zone_name"|*".$zone_name") panel_zone_id="$zone_id"; panel_zone_name="$zone_name" ;;
@@ -862,8 +928,21 @@ cmd_install() {
   # 2026-12-04: s-ui holds 2096 on a shared server). Pick the first free
   # port in 2097-2120; on a re-run, keep the port already stored in the
   # 3x-ui DB.
+  # A pre-existing 3x-ui keeps its own panel port: the upstream
+  # installer applies the requested port only on a fresh install
+  # (proven 2026-12-05: a re-run asked for :2010, the panel stayed on
+  # its old :2020 and the install aborted checking :2010). Show the
+  # existing ports first; the existing panel port becomes the default,
+  # and a stale preset from an earlier run never overrides it.
+  detect_existing_xui
+  local panel_default="2053"
+  [ -n "$EXISTING_PANEL_PORT" ] && panel_default="$EXISTING_PANEL_PORT"
+  if [ -n "${PANEL_PORT:-}" ] && [ -n "$EXISTING_PANEL_PORT" ] && [ "$PANEL_PORT" != "$EXISTING_PANEL_PORT" ]; then
+    info "existing 3x-ui panel is on :$EXISTING_PANEL_PORT, not :$PANEL_PORT — keeping the existing port"
+    PANEL_PORT="$EXISTING_PANEL_PORT"
+  fi
   local xhttp_default
-  ask_port PANEL_PORT "Panel port" "2053" || return 1
+  ask_port PANEL_PORT "Panel port" "$panel_default" || return 1
   xhttp_default=$(first_free_port 13088 13099 || echo "")
   [ -n "$xhttp_default" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
   ask_port XHTTP_PORT "XHTTP port" "$xhttp_default" || return 1
@@ -920,6 +999,15 @@ cmd_install() {
   # without rewriting install-result.env — reset_panel_credentials below
   # forces the DB back to the file's values. Never touches ~/sui-vpn or sui-panel.
   backup_before_change
+  # Self-install the filter3xui command FIRST, before the panel install:
+  # if anything below aborts, the user still has `filter3xui status` /
+  # `show` to diagnose instead of "command not found" (proven 2026-12-05).
+  local src
+  src=$(readlink -f "$0")
+  if [ "$src" != "/usr/local/bin/filter3xui" ]; then
+    cp "$src" /usr/local/bin/filter3xui && chmod 755 /usr/local/bin/filter3xui \
+      || warn "could not install the filter3xui command"
+  fi
   local tag
   tag=$(resolve_latest_tag)
   info "installing 3x-ui $tag (panel :$PANEL_PORT, XHTTP :$XHTTP_PORT)"
@@ -933,17 +1021,28 @@ cmd_install() {
   systemctl stop x-ui.service 2>/dev/null || true
   reset_panel_credentials
   set_db_sub_port "$SUB_PORT" || return 1
+  # The panel port is whatever the DB says, not what was requested: the
+  # upstream installer keeps an existing install's webPort. Read it back
+  # and use it for everything downstream (wait, ingress, summary).
+  local requested_panel_port="$PANEL_PORT"
+  PANEL_PORT=$(effective_panel_port "$PANEL_PORT")
+  if [ "$PANEL_PORT" != "$requested_panel_port" ]; then
+    info "panel is on :$PANEL_PORT (existing install kept its port), using that instead of the requested :$requested_panel_port"
+    save_state
+    if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT"; then
+        info "tunnel ingress updated: $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
+      else
+        warn "could not update the tunnel ingress for the panel port — fix it in the dashboard (Zero Trust -> Networks -> Tunnels -> $TUNNEL_NAME)"
+      fi
+    elif [ "$CF_MODE" = "manual" ]; then
+      warn "panel is on :$PANEL_PORT but the dashboard tunnel points at :$requested_panel_port — update the panel public hostname in the dashboard to http://127.0.0.1:$PANEL_PORT"
+    fi
+  fi
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
   wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
 
-  # --- 6. Self-install the filter3xui command.
-  local src
-  src=$(readlink -f "$0")
-  if [ "$src" != "/usr/local/bin/filter3xui" ]; then
-    cp "$src" /usr/local/bin/filter3xui && chmod 755 /usr/local/bin/filter3xui
-  fi
-
-  # --- 7. VLESS identity for the XHTTP inbound. Plain VLESS only (see
+  # --- 6. VLESS identity for the XHTTP inbound. Plain VLESS only (see
   # build_inbound_payload): the phone-proven config has no ML-KEM.
   VLESS_UUID=${VLESS_UUID:-$(gen_uuid)}
   CLIENT_SUBID=${CLIENT_SUBID:-$(gen_subid)}
@@ -951,7 +1050,7 @@ cmd_install() {
   XHTTP_MODE="packet-up"
   save_state
 
-  # --- 8. Create the XHTTP inbound through the panel API, then read the
+  # --- 7. Create the XHTTP inbound through the panel API, then read the
   # stored inbound back from the DB and print what the panel kept.
   export XHTTP_PORT
   local payload="$D/.inbound.json" resp inbound_id
@@ -975,7 +1074,7 @@ cmd_install() {
   fi
   rm -f "$COOKIE_JAR" "$D/.login.out" "$payload"
 
-  # --- 9. cloudflared (tunnel binary only) + start the tunnel when a run
+  # --- 8. cloudflared (tunnel binary only) + start the tunnel when a run
   # token is available (API path or dashboard path).
   if [ ! -x "$CLOUDFLARED_BIN" ]; then
     info "downloading cloudflared"
@@ -990,7 +1089,7 @@ cmd_install() {
     echo "    sudo filter3xui tunnel-setup"
   fi
 
-  # --- 10. The deliverable.
+  # --- 9. The deliverable.
   print_summary
 }
 

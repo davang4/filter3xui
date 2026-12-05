@@ -219,6 +219,15 @@ PANEL_API_BASE="bogus/stale/path"
 panel_detect
 DETECT_RC=$?
 if [ "$DETECT_RC" -eq 0 ] && [ "$PANEL_API_BASE" = "testbase/panel/api/inbounds" ]; then ok "panel_detect logs in despite a stale PANEL_API_BASE"; else bad "panel_detect logs in despite a stale PANEL_API_BASE (rc=$DETECT_RC, PANEL_API_BASE=$PANEL_API_BASE)"; fi
+# 11c. panel_detect keeps the already-proved PANEL_PORT (v0.2.2): a
+# re-install keeps the old webPort while install-result.env may hold
+# the requested one, so the file must not override the proved port.
+printf 'XUI_USERNAME=admin\nXUI_PASSWORD=s3cret!\nXUI_PANEL_PORT=9999\nXUI_WEB_BASE_PATH=testbase\n' > /tmp/f3x-result3.env
+export XUI_RESULT=/tmp/f3x-result3.env
+PANEL_PORT=18097
+panel_detect
+DETECT_RC=$?
+if [ "$DETECT_RC" -eq 0 ] && [ "$PANEL_PORT" = "18097" ]; then ok "panel_detect keeps the proved panel port over the file"; else bad "panel_detect keeps the proved panel port over the file (rc=$DETECT_RC, PANEL_PORT=$PANEL_PORT)"; fi
 unset XUI_RESULT
 kill $STUB_PID 2>/dev/null; wait $STUB_PID 2>/dev/null
 unset PANEL_PORT PANEL_USER PANEL_PASS
@@ -356,6 +365,14 @@ if cf_setup_all >/dev/null 2>&1; then ok "cf_setup_all completes the Cloudflare 
 CF_API_TOKEN="bad-token"
 if cf_validate_token >/dev/null 2>&1; then bad "cf_validate_token must fail on a bad token"; else ok "cf_validate_token fails on a bad token"; fi
 CF_API_TOKEN="test-token"
+# 14c. The panel-port correction re-applies the ingress with the corrected
+# port (v0.2.2): the DB says :2020 while :2010 was requested.
+if cf_set_ingress acc-1 tun-1 vpn.example.com 13088 panel.vpn.example.com 2020 \
+  && grep -q '"service": "http://127.0.0.1:2020"' /tmp/f3x-cf-requests.log; then
+  ok "ingress re-apply carries the corrected panel port"
+else
+  bad "ingress re-apply carries the corrected panel port"
+fi
 kill $CF_STUB_PID 2>/dev/null; wait $CF_STUB_PID 2>/dev/null
 unset CF_API_BASE CF_API_TOKEN TUNNEL_ID
 
@@ -389,6 +406,69 @@ if [ -n "$PERSONAL_HITS" ] || [ -n "$OTHER_IPS" ]; then
   bad "personal values found in the repo: ${PERSONAL_HITS:-} ${OTHER_IPS:-}"
 else
   ok "no personal values in the repo"
+fi
+
+# 17. Panel port in the 3x-ui DB: read plain and JSON shapes, missing key.
+export XUI_DB=/tmp/f3x-panel.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("webPort","2020")); db.commit()'
+[ "$(db_panel_port)" = "2020" ] && ok "db_panel_port reads plain value" || bad "db_panel_port reads plain value (got [$(db_panel_port)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("\"2021\"", "webPort")); db.commit()'
+[ "$(db_panel_port)" = "2021" ] && ok "db_panel_port reads JSON-string value" || bad "db_panel_port reads JSON-string value (got [$(db_panel_port)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("2022", "webPort")); db.commit()'
+[ "$(db_panel_port)" = "2022" ] && ok "db_panel_port reads JSON-number value" || bad "db_panel_port reads JSON-number value (got [$(db_panel_port)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("DELETE FROM settings WHERE key=\"webPort\""); db.commit()'
+[ -z "$(db_panel_port)" ] && ok "db_panel_port is empty without the key" || bad "db_panel_port is empty without the key"
+rm -f "$XUI_DB"
+[ -z "$(db_panel_port)" ] && ok "db_panel_port is empty without a DB" || bad "db_panel_port is empty without a DB"
+unset XUI_DB
+
+# 18. Pre-existing 3x-ui detection prints the real panel + sub ports.
+export XUI_DB=/tmp/f3x-panel.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("webPort","2020")); db.execute("INSERT INTO settings VALUES(?,?)", ("subPort","2096")); db.commit()'
+detect_existing_xui > /tmp/f3x-detect.out
+OUT=$(cat /tmp/f3x-detect.out)
+if [ "$EXISTING_PANEL_PORT" = "2020" ] && [ "$EXISTING_SUB_PORT" = "2096" ] \
+  && case "$OUT" in *'existing 3x-ui found: panel on :2020, subscription on :2096'*) true ;; *) false ;; esac; then
+  ok "detect_existing_xui reports the real panel + sub ports"
+else
+  bad "detect_existing_xui reports the real panel + sub ports (got [$OUT] panel=[$EXISTING_PANEL_PORT] sub=[$EXISTING_SUB_PORT])"
+fi
+rm -f "$XUI_DB"
+detect_existing_xui > /tmp/f3x-detect.out
+OUT=$(cat /tmp/f3x-detect.out)
+if [ -z "$EXISTING_PANEL_PORT" ] && [ -z "$EXISTING_SUB_PORT" ] && [ -z "$OUT" ]; then
+  ok "detect_existing_xui is silent without a 3x-ui"
+else
+  bad "detect_existing_xui is silent without a 3x-ui (got [$OUT])"
+fi
+unset XUI_DB
+
+# 19. effective_panel_port: the DB webPort wins, otherwise the request.
+export XUI_DB=/tmp/f3x-panel.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("webPort","2020")); db.commit()'
+[ "$(effective_panel_port 2010)" = "2020" ] && ok "effective_panel_port uses the DB port over the requested one" || bad "effective_panel_port uses the DB port over the requested one (got [$(effective_panel_port 2010)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("notaport", "webPort")); db.commit()'
+[ "$(effective_panel_port 2010)" = "2010" ] && ok "effective_panel_port falls back on a bad DB value" || bad "effective_panel_port falls back on a bad DB value (got [$(effective_panel_port 2010)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("70000", "webPort")); db.commit()'
+[ "$(effective_panel_port 2010)" = "2010" ] && ok "effective_panel_port falls back on an out-of-range DB value" || bad "effective_panel_port falls back on an out-of-range DB value (got [$(effective_panel_port 2010)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-panel.db"); db.execute("DELETE FROM settings WHERE key=\"webPort\""); db.commit()'
+[ "$(effective_panel_port 2010)" = "2010" ] && ok "effective_panel_port falls back without a DB value" || bad "effective_panel_port falls back without a DB value (got [$(effective_panel_port 2010)])"
+rm -f "$XUI_DB"
+[ "$(effective_panel_port 2010)" = "2010" ] && ok "effective_panel_port falls back without a DB" || bad "effective_panel_port falls back without a DB (got [$(effective_panel_port 2010)])"
+unset XUI_DB
+
+# 20. The filter3xui command is self-installed BEFORE the panel is waited
+# on (v0.2.2): a later abort still leaves `filter3xui status` usable.
+SELF_LINE=$(grep -n 'cp "\$src" /usr/local/bin/filter3xui' install.sh | head -1 | cut -d: -f1)
+SELF_COUNT=$(grep -c 'cp "\$src" /usr/local/bin/filter3xui' install.sh)
+WAIT_LINE=$(grep -n 'wait_panel "\$PANEL_PORT"' install.sh | head -1 | cut -d: -f1)
+if [ "$SELF_COUNT" = "1" ] && [ -n "$SELF_LINE" ] && [ -n "$WAIT_LINE" ] && [ "$SELF_LINE" -lt "$WAIT_LINE" ]; then
+  ok "filter3xui command is installed before wait_panel"
+else
+  bad "filter3xui command is installed before wait_panel (self=$SELF_LINE count=$SELF_COUNT wait=$WAIT_LINE)"
 fi
 
 echo

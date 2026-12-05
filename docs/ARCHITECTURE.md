@@ -16,7 +16,7 @@ to `<tunnel-id>.cfargotunnel.com`), not in the client link, not in the
 subscription. The XHTTP inbound listens on localhost only. The panel is
 reached through the same tunnel at `https://panel.<hostname>/<base>/`.
 
-## The install journey (v0.2.0)
+## The install journey (v0.2.2)
 
 `install` is the whole journey; nothing is assumed. It prompts, in
 order, for a Cloudflare API token (hidden, used once, never stored),
@@ -24,7 +24,12 @@ the XHTTP hostname (required, no default), the tunnel name (default
 `filter3xui`), the panel hostname (default `panel.<xhttp-host>`), the
 panel port (2053) and the XHTTP port (first free in 13088–13099). On a
 non-TTY run the same values come from `CF_API_TOKEN`, `TUNNEL_HOST`,
-`TUNNEL_NAME`, `PANEL_HOST`, `PANEL_PORT`, `XHTTP_PORT`.
+`TUNNEL_NAME`, `PANEL_HOST`, `PANEL_PORT`, `XHTTP_PORT`. When a 3x-ui
+is already on the server, the installer first reads its real panel +
+subscription ports from its DB and prints them; the existing panel
+port becomes the prompt default and a stale preset from an earlier run
+never overrides it — the upstream installer keeps an existing
+install's panel port and ignores a different requested one.
 
 With the API token it then, by API:
 
@@ -46,18 +51,23 @@ the token at a hidden prompt), or to panel-only install with
 `filter3xui tunnel-setup` later. The panel install never blocks on the
 tunnel.
 
-Then it installs 3x-ui, fixes the subscription port and the DB
-credentials, waits for the panel to answer HTTP, creates the
-VLESS-XHTTP inbound through the panel API, reads the stored inbound
-back from the panel DB and prints its decryption + mode, starts
-cloudflared, and prints the final summary: panel URL, username,
-password, and the client config link. `show` prints the same summary.
+Then it installs 3x-ui (self-installing the `filter3xui` command first,
+right after the pre-change snapshot, so a later abort still leaves
+`filter3xui status` / `show` usable), fixes the subscription port and
+the DB credentials, reads the actual panel port back from the DB and
+uses it for everything downstream — the wait, the tunnel ingress
+(re-applied by API when it changed), and the summary — waits for the
+panel to answer HTTP, creates the VLESS-XHTTP inbound through the
+panel API, reads the stored inbound back from the panel DB and prints
+its decryption + mode, starts cloudflared, and prints the final
+summary: panel URL, username, password, and the client config link.
+`show` prints the same summary.
 
 ## Components on the server
 
 | Component | Location | Notes |
 | --- | --- | --- |
-| 3x-ui panel | /usr/local/x-ui, /etc/x-ui/x-ui.db | service `x-ui.service`, port 2053, random web base path, creds in /etc/x-ui/install-result.env (600) |
+| 3x-ui panel | /usr/local/x-ui, /etc/x-ui/x-ui.db | service `x-ui.service`, port 2053 by default (an existing install keeps its own port — the installer reads it from the DB), random web base path, creds in /etc/x-ui/install-result.env (600) |
 | Xray core | /usr/local/x-ui/bin/xray-linux-amd64 | bundled with the panel (3.12 names it xray-linux-amd64, not xray) |
 | XHTTP inbound | inside the panel DB | VLESS, network xhttp, mode packet-up, path `<uuid>-vx`, decryption `none` (plain) |
 | cloudflared | /usr/local/bin/cloudflared | service `filter3xui-tunnel.service`, token from ~/filter3xui/tunnel-token.env (600) |

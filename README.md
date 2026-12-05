@@ -53,7 +53,9 @@ order:
 4. **Panel hostname** (default `panel.<xhttp-hostname>`, e.g.
    `panel.vpn.example.com`).
 5. **Panel port** (default 2053) and **XHTTP port** (default: first
-   free port in 13088–13099).
+   free port in 13088–13099). If a 3x-ui is already on the server, the
+   installer shows its real panel port first and keeps it — the
+   upstream installer ignores a different requested port.
 
 Everything else is generated: the VLESS UUID, the panel credentials
 (upstream installer), the subscription port (a free one — see below).

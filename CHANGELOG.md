@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.2 — 2026-12-05
+
+- FIX: the panel-port mismatch that broke a real v0.2.1 install. The
+  upstream installer keeps an existing install's panel port (webPort)
+  instead of applying the requested one, so the installer asked for
+  :2010 while the panel stayed on its old :2020 and aborted checking
+  :2010. Now it detects a pre-existing 3x-ui before asking for ports
+  (reads the real panel + subscription ports from its DB and prints
+  them; the existing panel port becomes the default and a stale preset
+  from an earlier run never overrides it), reads the actual webPort
+  back from the DB after the upstream install and uses THAT for
+  wait_panel, the tunnel ingress (re-applied by API when it changed,
+  with a dashboard warning on the manual path) and the summary, and
+  panel_detect keeps the already-proved PANEL_PORT instead of the
+  file's. The `filter3xui` command is now self-installed right after
+  the pre-change snapshot, so a later abort still leaves `filter3xui
+  status` / `show` usable instead of "command not found".
+
 ## 0.2.1 — 2026-12-05
 
 - FIX: the Cloudflare API token prompt and docs now give a prefilled

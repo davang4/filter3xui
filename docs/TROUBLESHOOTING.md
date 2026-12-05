@@ -6,6 +6,19 @@ Something else holds the panel port. The installer names the process.
 Free the port, or edit the port in `~/filter3xui/state.env` (PANEL_PORT)
 and re-run. The installer never kills anything by itself.
 
+## `install` stops: "3x-ui panel did not come up on :<port>"
+
+The panel is almost certainly running on a different port: the
+upstream installer keeps an existing install's panel port (webPort)
+instead of applying the requested one. Since v0.2.2 the installer
+detects the existing install first, prints its real panel port, and
+uses that port for the wait, the tunnel ingress and the summary — so
+re-running the install picks the right port by itself. If you still
+see this, run `sudo filter3xui status` (the command is installed
+before the panel wait since v0.2.2) and check the journal:
+`journalctl -u x-ui --no-pager -n 50` — the line "Web server running
+HTTPS on [::]:<port>" tells you the real port.
+
 ## `install` warns: "subscription port 2096 is taken"
 
 Outdated: the installer (v0.1.3+) picks a free subscription port
