@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.4 — 2026-12-05
+
+- FIX: the tunnel ingress re-PUT failed with "Missing X-Auth-Key,
+  X-Auth-Email or Authorization headers". The installer unset
+  CF_API_TOKEN right after the Cloudflare setup phase, but the
+  post-install re-PUTs (panel-port correction and panel-scheme
+  correction) still call the API — cf_call then sent an empty Bearer
+  header and Cloudflare rejected it, so the stored ingress kept the
+  panel rule as http:// against an HTTPS-only panel and the panel URL
+  502d. The token is now kept for the whole install (it lives only in
+  a shell variable, never stored, printed or logged) and unset only at
+  the very end. Also, the panel scheme is now detected from the
+  already-running panel BEFORE the Cloudflare setup, so the FIRST
+  ingress PUT already carries the right scheme (https + noTLSVerify
+  for an HTTPS-only panel); the re-PUT after wait_panel stays as a
+  fallback. The dashboard instructions print the detected scheme too.
+- FIX: a pre-existing install with no install-result.env broke the
+  panel login. An install the user made himself never had that file,
+  and the upstream re-install does not create it, so panel_detect
+  failed ("no /etc/x-ui/install-result.env"), no inbound was created
+  and the summary printed Username: ? Password: ? with a double slash
+  in the panel URL. The installer now reads the username from the DB
+  users table and the base path from the DB settings, generates a
+  fresh password, sets it with `x-ui setting` while x-ui is stopped,
+  and writes install-result.env (mode 600) — the password is never
+  printed or logged. The summary URL no longer doubles the slash when
+  the base path is empty, and panel_detect skips an empty base path
+  instead of requesting `//csrf-token`.
+- FIX: a re-run after a successful install no longer aborts on the
+  XHTTP port. The strict check rejected the port because the inbound
+  already listened on it. The installer now detects the existing
+  VLESS-XHTTP inbound on the port (decryption none, mode packet-up),
+  reuses it — adopting its client UUID and subId into state so the
+  printed link matches what the panel serves — and suggests that port
+  as the default. A foreign inbound on the port still stops the
+  install with a clear message.
+
 ## 0.2.3 — 2026-12-05
 
 - FIX: the port check rejected x-ui's own ports. v0.2.2 correctly

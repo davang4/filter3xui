@@ -75,7 +75,10 @@ without `CF_API_TOKEN` installs panel-only (see below).
   re-run) and sets its ingress in one PUT — the ingress PUT replaces
   the whole config, so the list is always complete:
   `<xhttp-host>` → `http://127.0.0.1:<xhttp-port>`,
-  `<panel-host>` → `http://127.0.0.1:<panel-port>`,
+  `<panel-host>` → `http://127.0.0.1:<panel-port>` (or `https://`
+  with No TLS Verify when the panel serves HTTPS only, e.g. a
+  pre-existing install with SSL — the scheme is detected from the
+  running panel before the first PUT),
   plus an `http_status:404` catch-all.
 - Fetches the tunnel run token from the API and writes it to
   `~/filter3xui/tunnel-token.env` (mode 600) without ever printing it.
@@ -111,7 +114,12 @@ without `CF_API_TOKEN` installs panel-only (see below).
 
 `sudo filter3xui show` prints the same summary again. The panel URL
 goes through the tunnel (https) when the tunnel is up; otherwise it
-prints the direct `http://<server-ip>:<panel-port>/` address.
+prints the direct `<scheme>://<server-ip>:<panel-port>/` address
+(http, or https when the panel serves HTTPS only). A re-run after a
+successful install reuses the existing XHTTP inbound on its port
+instead of creating a second one, and a pre-existing 3x-ui without
+`install-result.env` gets one: the installer reads the panel username
+from the DB, generates a fresh password and writes the file.
 
 ## Clients
 

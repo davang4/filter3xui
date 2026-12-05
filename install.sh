@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.3"
+FILTER3XUI_VERSION="0.2.4"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -257,6 +257,161 @@ except Exception:
 PYEOF
 }
 
+db_panel_user() {
+  # Prints the first panel username from the 3x-ui DB users table, or
+  # nothing. A pre-existing install made by hand has no
+  # install-result.env, so the username must come from here (the DB is
+  # the only place it lives).
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT username FROM users ORDER BY id LIMIT 1").fetchone()
+    if row and row[0]:
+        print(row[0])
+except Exception:
+    pass
+PYEOF
+}
+
+db_panel_base_path() {
+  # Prints the panel web base path stored in the 3x-ui DB, or nothing.
+  # Same value shapes as db_panel_port: plain "/base/" or a JSON string.
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT value FROM settings WHERE key='webBasePath'").fetchone()
+    if row and row[0] is not None:
+        v = row[0]
+        try:
+            j = json.loads(v)
+            print(j if isinstance(j, str) else v)
+        except Exception:
+            print(v)
+except Exception:
+    pass
+PYEOF
+}
+
+db_inbound_on_port() {
+  # db_inbound_on_port <port> — describes the inbound on that port, if
+  # any, from the panel DB. Prints one tab-separated line:
+  #   "reuse<TAB><id><TAB><client-uuid><TAB><subId>" — a VLESS-XHTTP
+  #   inbound with the PROVEN settings (decryption none, mode packet-up),
+  #   safe to reuse on a re-run instead of creating a second inbound
+  #   on the same port;
+  #   "other<TAB><id>" — an inbound is on the port but is not that shape
+  #   (e.g. an old ML-KEM / stream-one inbound), so it must not be
+  #   reused and a new one cannot bind there either;
+  # nothing when no inbound is on the port. Returns 1 when nothing was
+  # printed. Only settings/stream_settings are read, so it does not
+  # depend on the protocol column.
+  local port="$1"
+  [ -f "$XUI_DB" ] || return 1
+  XUI_DB="$XUI_DB" FILTER3XUI_PORT="$port" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3, sys
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    rows = db.execute(
+        "SELECT id, settings, stream_settings FROM inbounds WHERE port=?",
+        (int(os.environ["FILTER3XUI_PORT"]),)).fetchall()
+except Exception:
+    raise SystemExit(1)
+for row in rows:
+    try:
+        s = json.loads(row[1] or "{}")
+        t = json.loads(row[2] or "{}")
+    except Exception:
+        print("other\t%s" % row[0])
+        raise SystemExit(0)
+    clients = s.get("clients") or []
+    xhttp = t.get("xhttpSettings") or {}
+    if (t.get("network") == "xhttp" and s.get("decryption") == "none"
+            and xhttp.get("mode") == "packet-up" and clients):
+        c = clients[0]
+        print("reuse\t%s\t%s\t%s" % (row[0], c.get("id", ""), c.get("subId", "")))
+        raise SystemExit(0)
+    print("other\t%s" % row[0])
+    raise SystemExit(0)
+raise SystemExit(1)
+PYEOF
+}
+
+default_xhttp_port() {
+  # default_xhttp_port — the XHTTP port to suggest: the port of an
+  # existing reusable inbound first (a re-run reuses it instead of
+  # opening a second one), otherwise the first free port in 13088-13099.
+  local p
+  for p in $(seq 13088 13099); do
+    if db_inbound_on_port "$p" 2>/dev/null | grep -q '^reuse'; then
+      echo "$p"
+      return 0
+    fi
+  done
+  first_free_port 13088 13099
+}
+
+require_xhttp_port() {
+  # require_xhttp_port <port> — the XHTTP port must be free, UNLESS our
+  # own VLESS-XHTTP inbound already listens on it: a re-run after a
+  # successful install reuses that inbound instead of failing (proven
+  # 2026-12-05: the strict check aborted a re-run with the inbound
+  # already on 13088). A foreign inbound on the port still stops the
+  # install — a second one cannot bind there.
+  local port="$1" desc
+  if port_free "$port"; then return 0; fi
+  desc=$(db_inbound_on_port "$port" 2>/dev/null || true)
+  case "$desc" in
+    reuse*) info "reusing the existing XHTTP inbound on :$port"; return 0 ;;
+    other*) fail "an inbound already exists on :$port with different settings — remove it in the panel or re-run with another XHTTP port"; return 1 ;;
+  esac
+  require_port_free "$port" "XHTTP inbound"
+}
+
+gen_password() {
+  # A random 16-char alphanumeric panel password. Shell-safe, so it can
+  # go into install-result.env and `x-ui setting -password` as-is, and
+  # it is never printed or logged.
+  tr -dc 'A-Za-z0-9' </dev/urandom | head -c 16; echo
+}
+
+write_panel_result_file() {
+  # write_panel_result_file <user> <pass> <port> <base> — writes
+  # install-result.env (mode 600) with the credentials the installer
+  # itself reads back (panel_detect / panel_creds / panel_base_path).
+  # Used when a pre-existing install has no result file at all. Values
+  # are single-quoted (the username comes from the DB and may hold
+  # shell-special characters); the file is sourced, so this is safe.
+  local user="$1" pass="$2" port="$3" base="$4"
+  {
+    printf 'XUI_USERNAME=%s\n' "'${user//\'/\'\\\'\'}'"
+    printf 'XUI_PASSWORD=%s\n' "'${pass//\'/\'\\\'\'}'"
+    printf 'XUI_PANEL_PORT=%s\n' "'${port//\'/\'\\\'\'}'"
+    printf 'XUI_WEB_BASE_PATH=%s\n' "'${base//\'/\'\\\'\'}'"
+  } > "$XUI_RESULT" || return 1
+  chmod 600 "$XUI_RESULT"
+}
+
+early_panel_scheme() {
+  # early_panel_scheme — when a panel is already running (a pre-existing
+  # install), detect its scheme NOW so the FIRST ingress PUT already
+  # carries the right panel scheme. Sets PANEL_SCHEME when the running
+  # panel answers; the post-install re-PUT after wait_panel stays as a
+  # fallback (the scheme can change across the reinstall). No-op when
+  # no panel is running or the scheme is already known.
+  local scheme
+  if [ -n "${PANEL_SCHEME:-}" ] || [ -z "${EXISTING_PANEL_PORT:-}" ]; then return 0; fi
+  scheme=$(panel_scheme "$PANEL_PORT" 2>/dev/null || echo "")
+  if [ -n "$scheme" ]; then
+    PANEL_SCHEME="$scheme"
+    info "existing panel serves $PANEL_SCHEME — the tunnel ingress will use it"
+  fi
+  return 0
+}
+
 effective_panel_port() {
   # effective_panel_port <requested-port> — prints the panel port the
   # panel is actually on: the webPort stored in the 3x-ui DB when it is
@@ -327,15 +482,37 @@ detect_existing_xui() {
 }
 
 reset_panel_credentials() {
-  # reset_panel_credentials — force the 3x-ui DB credentials to the values
-  # in install-result.env. An upstream RE-install regenerates the DB
-  # password but does NOT rewrite that file, so after a re-run the file
-  # and the DB disagree and every API login fails (proven 2026-12-04).
-  # On a fresh install both already agree, so this is a no-op there.
+  # reset_panel_credentials — make the 3x-ui DB credentials match
+  # install-result.env, creating that file when a pre-existing install
+  # never had one. An upstream RE-install regenerates the DB password
+  # but does NOT rewrite the file, so after a re-run the file and the
+  # DB disagree and every API login fails (proven 2026-12-04). And an
+  # install the user made himself has no file at all (proven 2026-12-05:
+  # "no /etc/x-ui/install-result.env", Username: ?, Password: ?). In
+  # that case the username comes from the DB users table, a fresh
+  # password is generated and set with `x-ui setting`, and the file is
+  # written (mode 600) so later runs find it — the file is written
+  # BEFORE the DB is changed, so a failed `setting` call can be retried
+  # by the next run, which re-syncs the DB to the file's password. The
+  # password is never printed or logged.
   # Never aborts the install: on failure it warns and lets panel_detect
   # report the login problem instead. Call while x-ui is stopped.
   local user pass
-  [ -f "$XUI_RESULT" ] || return 0
+  if [ ! -f "$XUI_RESULT" ]; then
+    user=$(db_panel_user)
+    [ -n "$user" ] || { warn "no panel user in the 3x-ui DB and no $XUI_RESULT — panel API login may fail (see TROUBLESHOOTING)"; return 0; }
+    pass=$(gen_password)
+    [ -n "$pass" ] || return 0
+    write_panel_result_file "$user" "$pass" "${PANEL_PORT:-2053}" "$(db_panel_base_path)" \
+      || { warn "could not write $XUI_RESULT — panel API login may fail (see TROUBLESHOOTING)"; return 0; }
+    [ -x "$XUI_BIN" ] || return 0
+    if "$XUI_BIN" setting -username "$user" -password "$pass" >/dev/null 2>&1; then
+      info "panel credentials created (install-result.env was missing)"
+    else
+      warn "could not set panel credentials (panel API login may fail — see TROUBLESHOOTING)"
+    fi
+    return 0
+  fi
   # shellcheck disable=SC1090
   . "$XUI_RESULT"
   user=${XUI_USERNAME:-}; pass=${XUI_PASSWORD:-}
@@ -533,6 +710,7 @@ panel_detect() {
   # detect the scheme here when wait_panel did not already set it.
   [ -n "${PANEL_SCHEME:-}" ] || PANEL_SCHEME=$(panel_scheme "$PANEL_PORT" || echo "http")
   for base in "$WEBPATH" "managepanel"; do
+    [ -n "$base" ] || continue  # an empty base path would double the slash
     if panel_login "$base" && panel_list_ok "$base"; then
       info "panel API found at /$PANEL_API_BASE"
       return 0
@@ -608,6 +786,26 @@ PYEOF
   mode=$(printf '%s\n' "$out" | sed -n '2p')
   echo "stored inbound: decryption=$dec, mode=$mode"
   [ "$dec" = "none" ] && [ "$mode" = "packet-up" ]
+}
+
+reuse_existing_inbound() {
+  # reuse_existing_inbound — true when the panel DB already has our
+  # VLESS-XHTTP inbound on $XHTTP_PORT (a re-run after a successful
+  # install). Adopts it into state: INBOUND_ID, VLESS_UUID and
+  # CLIENT_SUBID come from the stored inbound, so the printed client
+  # link matches what the panel actually serves. The caller skips the
+  # add call in that case.
+  local desc _tag id uuid subid
+  desc=$(db_inbound_on_port "$XHTTP_PORT" 2>/dev/null || true)
+  case "$desc" in reuse*) ;; *) return 1 ;; esac
+  IFS=$'\t' read -r _tag id uuid subid <<< "$desc"
+  [ -n "$id" ] && [ -n "$uuid" ] || return 1
+  INBOUND_ID="$id"; VLESS_UUID="$uuid"
+  [ -n "$subid" ] && CLIENT_SUBID="$subid"
+  VLESS_ENC="none"; VLESS_ENKEY="none"; XHTTP_MODE="packet-up"
+  save_state
+  info "reusing the existing XHTTP inbound (id $id, port $XHTTP_PORT)"
+  return 0
 }
 
 # ---------------------------------------------------------------- Cloudflare API
@@ -816,8 +1014,8 @@ cf_setup_all() {
     TUNNEL_ID=$(cf_create_tunnel "$account_id" "$TUNNEL_NAME") || { fail "could not create tunnel $TUNNEL_NAME (does a tunnel with this name already exist? pick another name with TUNNEL_NAME)"; return 1; }
     info "tunnel created: $TUNNEL_NAME ($TUNNEL_ID)"
   fi
-  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" || return 1
-  info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
+  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" || return 1
+  info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
   local run_token
   run_token=$(cf_tunnel_token "$account_id" "$TUNNEL_ID") || return 1
   [ -n "$run_token" ] || { fail "Cloudflare returned an empty tunnel run token"; return 1; }
@@ -865,10 +1063,13 @@ print_summary() {
   local base user pass url
   base=$(panel_base_path)
   IFS=$'\t' read -r user pass <<< "$(panel_creds)"
+  # ${base:+$base/} appends "base/" only when a base path exists, so an
+  # empty base path gives ".../" and never "...//" (proven 2026-12-05:
+  # the summary printed https://panel...// with no result file).
   if [ -n "${PANEL_HOST:-}" ] && tunnel_is_up; then
-    url="https://$PANEL_HOST/$base/"
+    url="https://$PANEL_HOST/${base:+$base/}"
   else
-    url="${PANEL_SCHEME:-http}://<server-ip>:${PANEL_PORT:-2053}/$base/"
+    url="${PANEL_SCHEME:-http}://<server-ip>:${PANEL_PORT:-2053}/${base:+$base/}"
   fi
   echo
   echo "=================================================="
@@ -1024,7 +1225,7 @@ cmd_install() {
   fi
   local xhttp_default
   ask_port PANEL_PORT "Panel port" "$panel_default" || return 1
-  xhttp_default=$(first_free_port 13088 13099 || echo "")
+  xhttp_default=$(default_xhttp_port || echo "")
   [ -n "$xhttp_default" ] || { fail "no free port in 13088-13099 for the XHTTP inbound"; return 1; }
   ask_port XHTTP_PORT "XHTTP port" "$xhttp_default" || return 1
   require_port_free_or_xui "$PANEL_PORT" "3x-ui panel" || return 1
@@ -1037,11 +1238,25 @@ cmd_install() {
     [ -n "$SUB_PORT" ] || { fail "no free port in 2097-2120 for the subscription server"; return 1; }
     info "subscription port: $SUB_PORT"
   fi
-  require_port_free "$XHTTP_PORT" "XHTTP inbound" || return 1
+  require_xhttp_port "$XHTTP_PORT" || return 1
+
+  # Detect the panel scheme early when a panel is already running, so
+  # the first ingress PUT below already carries the right scheme for
+  # the panel rule (proven 2026-12-05: the re-PUT after wait_panel was
+  # the only place the scheme was applied, and it failed because the
+  # API token had already been unset). The re-PUT stays as a fallback.
+  early_panel_scheme
 
   # --- 4. Cloudflare: create the tunnel + ingress + DNS by API, or fall
   # back to the dashboard run token, or to panel-only. The panel install
   # below never blocks on the tunnel.
+  # NOTE: the API token is NOT unset here. It lives only in this shell
+  # variable — never stored, printed or logged — and the install still
+  # needs it later: the ingress re-PUTs after the upstream install (the
+  # panel port correction and the scheme correction) call the API too.
+  # Unsetting it here broke the scheme re-PUT with "Missing X-Auth-Key,
+  # X-Auth-Email or Authorization headers" (proven 2026-12-05). It is
+  # unset at the very end of cmd_install, once the install is done.
   if [ "$CF_MODE" = "api" ]; then
     if cf_validate_token && cf_setup_all; then
       info "Cloudflare tunnel + DNS ready"
@@ -1050,7 +1265,6 @@ cmd_install() {
       warn "create the tunnel in the dashboard and run: sudo filter3xui tunnel-setup"
       CF_MODE="none"
     fi
-    unset CF_API_TOKEN
   fi
   if [ "$CF_MODE" = "none" ]; then
     echo
@@ -1059,7 +1273,8 @@ cmd_install() {
     echo "  Name: $TUNNEL_NAME"
     echo "  Public hostnames:"
     echo "    $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
-    echo "    $PANEL_HOST -> http://127.0.0.1:$PANEL_PORT"
+    echo "    $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
+    [ "${PANEL_SCHEME:-http}" = "https" ] && echo "  (the panel serves HTTPS only: use https and enable No TLS Verify)"
     echo "  (DNS is created automatically with the public hostname.)"
     local run_token
     ask_hidden run_token "Tunnel run token from the dashboard (hidden, empty to skip the tunnel for now): "
@@ -1111,13 +1326,13 @@ cmd_install() {
     info "panel is on :$PANEL_PORT (existing install kept its port), using that instead of the requested :$requested_panel_port"
     save_state
     if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT"; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}"; then
         info "tunnel ingress updated: $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
       else
         warn "could not update the tunnel ingress for the panel port — fix it in the dashboard (Zero Trust -> Networks -> Tunnels -> $TUNNEL_NAME)"
       fi
     elif [ "$CF_MODE" = "manual" ]; then
-      warn "panel is on :$PANEL_PORT but the dashboard tunnel points at :$requested_panel_port — update the panel public hostname in the dashboard to http://127.0.0.1:$PANEL_PORT"
+      warn "panel is on :$PANEL_PORT but the dashboard tunnel points at :$requested_panel_port — update the panel public hostname in the dashboard to ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
     fi
   fi
   systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
@@ -1148,7 +1363,12 @@ cmd_install() {
 
   # --- 7. Create the XHTTP inbound through the panel API, then read the
   # stored inbound back from the DB and print what the panel kept.
+  # On a re-run the inbound is already there: reuse it instead of
+  # creating a second one on the same port.
   export XHTTP_PORT
+  if reuse_existing_inbound; then
+    db_inbound_check "$INBOUND_ID" || warn "the panel stored different settings than requested — see TROUBLESHOOTING"
+  else
   local payload="$D/.inbound.json" resp inbound_id
   build_inbound_payload "$payload"
   python3 -m json.tool "$payload" >/dev/null || { fail "inbound payload is not valid JSON"; return 1; }
@@ -1169,6 +1389,7 @@ cmd_install() {
     warn "panel API unreachable — create the XHTTP inbound by hand (README-fa.md, section XHTTP)"
   fi
   rm -f "$COOKIE_JAR" "$D/.login.out" "$payload"
+  fi
 
   # --- 8. cloudflared (tunnel binary only) + start the tunnel when a run
   # token is available (API path or dashboard path).
@@ -1187,6 +1408,9 @@ cmd_install() {
 
   # --- 9. The deliverable.
   print_summary
+  # The API token is only forgotten now that the install is fully done
+  # (see step 4): the ingress re-PUTs above still needed it.
+  unset CF_API_TOKEN
 }
 
 cmd_tunnel_setup() {

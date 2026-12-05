@@ -56,6 +56,37 @@ https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%
 and re-run the install — the token is asked for again on every
 run, it is never stored.
 
+## Cloudflare API error: "Missing X-Auth-Key, X-Auth-Email or Authorization headers"
+
+A v0.2.3 bug, fixed in 0.2.4: the installer forgot the API token
+before the post-install ingress re-PUT, so Cloudflare got an empty
+Authorization header. Upgrade to 0.2.4 (re-run the one-command
+install) — the token is now kept until the install is fully done, and
+the panel scheme is detected from the running panel before the
+Cloudflare setup, so the first ingress PUT already uses the right
+scheme for the panel rule.
+
+## "no /etc/x-ui/install-result.env — is 3x-ui installed?"
+
+The 3x-ui on this server was installed by hand (not by this
+installer), so the file never existed, and the upstream re-install
+does not create it. Since 0.2.4 the installer handles that: it reads
+the panel username from the 3x-ui DB, generates a fresh password, sets
+it in the DB and writes the file (mode 600), so the summary prints a
+real username and password. If it still warns, the DB has no panel
+user at all — log in to the panel once in a browser and check that an
+admin user exists, then re-run the install.
+
+## Re-running the install after a successful one
+
+Since 0.2.4 a re-run reuses the existing XHTTP inbound on its port
+instead of failing on "port 13088 is already in use": it adopts the
+stored inbound (client UUID and subId included), so the printed link
+stays the same. If the port holds an inbound with different settings
+(e.g. an old ML-KEM / stream-one inbound), the install stops and says
+so — remove that inbound in the panel UI, or re-run with another
+XHTTP port.
+
 ## "could not create tunnel <name>"
 
 A tunnel with that name already exists on the account. Pick another

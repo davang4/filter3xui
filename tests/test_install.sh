@@ -247,7 +247,7 @@ printf 'XUI_USERNAME=testuser\nXUI_PASSWORD=testpass123\n' > /tmp/f3x-result.env
 rm -f /tmp/f3x-fake-xui.args
 XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-result.env reset_panel_credentials
 if grep -qx 'setting -username testuser -password testpass123' /tmp/f3x-fake-xui.args 2>/dev/null; then ok "reset_panel_credentials calls x-ui setting with file creds"; else bad "reset_panel_credentials calls x-ui setting with file creds"; fi
-XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-no-such-file reset_panel_credentials && ok "reset_panel_credentials is a no-op without result file" || bad "reset_panel_credentials is a no-op without result file"
+XUI_BIN=/tmp/f3x-fake-xui XUI_DB=/tmp/f3x-no-such-db XUI_RESULT=/tmp/f3x-no-such-file reset_panel_credentials && ok "reset_panel_credentials is a no-op without result file or DB user" || bad "reset_panel_credentials is a no-op without result file or DB user"
 
 # 13. Tunnel config JSON: both hostnames + the 404 catch-all, in order.
 # The ingress PUT replaces the WHOLE config, so the list must be complete.
@@ -666,6 +666,299 @@ d = json.load(open("/tmp/f3x-ingress-http.json"))
 ing = d["config"]["ingress"]
 assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "http://127.0.0.1:2053"}, ing[1]
 '; then ok "ingress JSON stays plain http by default"; else bad "ingress JSON stays plain http by default"; fi
+
+# 23. BUG 1 (v0.2.4): the post-install ingress re-PUT must still carry
+# the API token, and the FIRST ingress PUT must already use the panel
+# scheme detected from the running panel. Restart both stubs fresh.
+rm -f /tmp/f3x-cf-requests.log
+python3 /tmp/f3x-cf-stub.py >/dev/null 2>&1 &
+CF_STUB_PID=$!
+python3 /tmp/f3x-stub-https.py >/dev/null 2>&1 &
+HTTPS_PID=$!
+sleep 1
+export CF_API_BASE="http://127.0.0.1:18096/client/v4" CF_API_TOKEN="test-token"
+# 23a. early_panel_scheme: an HTTPS-only panel already running is
+# detected before the Cloudflare setup, and the first ingress PUT uses it.
+export EXISTING_PANEL_PORT=18095 PANEL_PORT=18095 PANEL_SCHEME=""
+early_panel_scheme
+[ "${PANEL_SCHEME:-}" = "https" ] && ok "early_panel_scheme detects https from the running panel" || bad "early_panel_scheme detects https from the running panel (got [${PANEL_SCHEME:-}])"
+# No existing panel: the scheme stays unset (fresh install defaults to http).
+export EXISTING_PANEL_PORT="" PANEL_SCHEME=""
+early_panel_scheme
+[ -z "${PANEL_SCHEME:-}" ] && ok "early_panel_scheme is a no-op without an existing panel" || bad "early_panel_scheme is a no-op without an existing panel (got [${PANEL_SCHEME:-}])"
+# A scheme already known (e.g. from state) is not re-probed.
+export EXISTING_PANEL_PORT=18095 PANEL_SCHEME="http"
+early_panel_scheme
+[ "${PANEL_SCHEME:-}" = "http" ] && ok "early_panel_scheme keeps an already-known scheme" || bad "early_panel_scheme keeps an already-known scheme (got [${PANEL_SCHEME:-}])"
+# 23b. cf_setup_all with PANEL_SCHEME=https: the FIRST configurations PUT
+# already carries https + noTLSVerify for the panel rule.
+export PANEL_SCHEME="https"
+D=/tmp/f3x-cf-23; rm -rf "$D"; mkdir -p "$D"
+unset TUNNEL_ID
+export TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=18095
+if cf_setup_all >/dev/null 2>&1; then ok "cf_setup_all completes with an https panel"; else bad "cf_setup_all completes with an https panel"; fi
+if grep -q 'PUT /client/v4/accounts/acc-1/cfd_tunnel/tun-1/configurations auth=\[Bearer test-token\]' /tmp/f3x-cf-requests.log \
+  && grep -q '"service": "https://127.0.0.1:18095"' /tmp/f3x-cf-requests.log \
+  && grep -q '"noTLSVerify": true' /tmp/f3x-cf-requests.log; then
+  ok "first ingress PUT already uses https + noTLSVerify for the panel"
+else
+  bad "first ingress PUT already uses https + noTLSVerify for the panel"
+fi
+# 23c. The post-install re-PUT (same call, after the setup phase) still
+# succeeds with the token in scope: the stub rejects any PUT without a
+# valid Bearer token, exactly like the live "Missing X-Auth-Key..."
+# failure. Two configurations PUTs with auth must be in the log.
+if cf_set_ingress acc-1 tun-1 vpn.example.com 13088 panel.vpn.example.com 18095 https; then
+  ok "ingress re-PUT succeeds after the setup phase"
+else
+  bad "ingress re-PUT succeeds after the setup phase"
+fi
+PUT_COUNT=$(grep -c 'PUT /client/v4/accounts/acc-1/cfd_tunnel/tun-1/configurations auth=\[Bearer test-token\]' /tmp/f3x-cf-requests.log)
+[ "$PUT_COUNT" = "2" ] && ok "both ingress PUTs carried the Bearer token" || bad "both ingress PUTs carried the Bearer token (got $PUT_COUNT)"
+# 23d. Structural: the token is unset exactly once, AFTER the last
+# ingress re-PUT in cmd_install — never between the setup and the re-PUT.
+UNSET_COUNT=$(grep -c 'unset CF_API_TOKEN' install.sh)
+UNSET_LINE=$(grep -n 'unset CF_API_TOKEN' install.sh | head -1 | cut -d: -f1)
+REPUT_LINE=$(grep -n 'cf_set_ingress' install.sh | tail -1 | cut -d: -f1)
+if [ "$UNSET_COUNT" = "1" ] && [ -n "$UNSET_LINE" ] && [ -n "$REPUT_LINE" ] && [ "$UNSET_LINE" -gt "$REPUT_LINE" ]; then
+  ok "CF_API_TOKEN is unset once, after the last ingress re-PUT"
+else
+  bad "CF_API_TOKEN is unset once, after the last ingress re-PUT (count=$UNSET_COUNT unset=$UNSET_LINE reput=$REPUT_LINE)"
+fi
+# 23e. With no scheme detected, the first ingress PUT stays plain http.
+export PANEL_SCHEME=""
+kill $CF_STUB_PID 2>/dev/null; wait $CF_STUB_PID 2>/dev/null
+rm -f /tmp/f3x-cf-requests.log
+python3 /tmp/f3x-cf-stub.py >/dev/null 2>&1 &
+CF2_PID=$!
+sleep 1
+D=/tmp/f3x-cf-23e; rm -rf "$D"; mkdir -p "$D"
+unset TUNNEL_ID
+if cf_setup_all >/dev/null 2>&1 \
+  && grep -q '"service": "http://127.0.0.1:18095"' /tmp/f3x-cf-requests.log; then
+  ok "first ingress PUT stays plain http without a detected scheme"
+else
+  bad "first ingress PUT stays plain http without a detected scheme"
+fi
+kill $CF2_PID $HTTPS_PID 2>/dev/null; wait $CF2_PID $HTTPS_PID 2>/dev/null
+unset CF_API_BASE CF_API_TOKEN TUNNEL_ID PANEL_SCHEME EXISTING_PANEL_PORT
+
+# 24. BUG 2 (v0.2.4): a pre-existing install with no install-result.env.
+# The username comes from the DB users table, a fresh password is
+# generated and set, and the file is written (mode 600) — then the
+# panel API login works with those credentials.
+export XUI_DB=/tmp/f3x-nofile.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-nofile.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("webPort","2020")); db.execute("INSERT INTO settings VALUES(?,?)", ("webBasePath","/RoIzEiZWm30dSgvKY2/")); db.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT, password TEXT, login_epoch INTEGER)"); db.execute("INSERT INTO users VALUES(?,?,?,?)", (1, "paneladmin", "old-bcrypt-hash", 0)); db.commit()'
+[ "$(db_panel_user)" = "paneladmin" ] && ok "db_panel_user reads the first user from the DB" || bad "db_panel_user reads the first user from the DB (got [$(db_panel_user)])"
+[ "$(db_panel_base_path)" = "/RoIzEiZWm30dSgvKY2/" ] && ok "db_panel_base_path reads the base path from the DB" || bad "db_panel_base_path reads the base path from the DB (got [$(db_panel_base_path)])"
+rm -f /tmp/f3x-fake-xui.args /tmp/f3x-nofile-result.env
+export XUI_BIN=/tmp/f3x-fake-xui XUI_RESULT=/tmp/f3x-nofile-result.env PANEL_PORT=2020
+OUT=$(reset_panel_credentials 2>&1); RESET_RC=$?
+GEN_PASS=$(grep -o 'setting -username paneladmin -password [A-Za-z0-9]*' /tmp/f3x-fake-xui.args 2>/dev/null | awk '{print $NF}')
+if [ "$RESET_RC" -eq 0 ] && [ "${#GEN_PASS}" = "16" ] \
+  && [ "$(stat -c %a /tmp/f3x-nofile-result.env 2>/dev/null)" = "600" ] \
+  && ! printf '%s' "$OUT" | grep -q "$GEN_PASS"; then
+  ok "missing result file: password generated, set via x-ui, file mode 600, password never printed"
+else
+  bad "missing result file: password generated, set via x-ui, file mode 600, password never printed (rc=$RESET_RC pass=[$GEN_PASS] OUT=[$OUT])"
+fi
+# The file sources back to the same credentials the installer reads.
+FILE_CREDS=$(XUI_RESULT=/tmp/f3x-nofile-result.env panel_creds)
+FILE_BASE=$(XUI_RESULT=/tmp/f3x-nofile-result.env panel_base_path)
+if [ "$FILE_CREDS" = "$(printf 'paneladmin\t%s' "$GEN_PASS")" ] && [ "$FILE_BASE" = "RoIzEiZWm30dSgvKY2" ]; then
+  ok "generated result file reads back as panel creds + base path"
+else
+  bad "generated result file reads back as panel creds + base path (creds=[$FILE_CREDS] base=[$FILE_BASE])"
+fi
+# End-to-end: the generated credentials log in to a stub panel and the
+# add call succeeds. The stub reads the expected password from a file
+# (so the generated one can be used) and 404s on any '//' path.
+cat > /tmp/f3x-stub93.py <<'PYEOF'
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+    def _log(self):
+        with open('/tmp/f3x-stub93-paths.log', 'a') as f:
+            f.write('%s %s\n' % (self.command, self.path))
+    def do_GET(self):
+        self._log()
+        if '//' in self.path:
+            self.send_response(404); self.end_headers(); return
+        if self.path.endswith('/csrf-token'):
+            token = 'POSTLOGIN' if 'session=AUTH' in self.headers.get('Cookie', '') else 'PRELOGIN'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            if 'session=AUTH' not in self.headers.get('Cookie', ''):
+                self.send_header('Set-Cookie', 'session=FAKESESSION; Path=/')
+            self.end_headers()
+            self.wfile.write(('{"success":true,"msg":"","obj":"%s"}' % token).encode())
+        elif self.path.endswith('/panel/api/inbounds/list'):
+            if 'session=AUTH' in self.headers.get('Cookie', ''):
+                self._json(200, {"success": True, "msg": "", "obj": []})
+            else:
+                self.send_response(401); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        self._log()
+        if '//' in self.path:
+            self.send_response(404); self.end_headers(); return
+        ln = int(self.headers.get('Content-Length', '0'))
+        raw = self.rfile.read(ln)
+        if self.path.endswith('/login'):
+            try:
+                expect = open('/tmp/f3x-expect-pass.txt').read().strip()
+            except Exception:
+                expect = ''
+            ok = (self.headers.get('Content-Type', '').startswith('application/json')
+                  and self.headers.get('X-CSRF-Token') == 'PRELOGIN')
+            try:
+                d = json.loads(raw)
+                ok = ok and d.get('username') == 'paneladmin' and d.get('password') == expect and d.get('twoFactorCode') == ''
+            except Exception:
+                ok = False
+            if ok:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Set-Cookie', 'session=AUTH; Path=/')
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"msg":"","obj":null}')
+            else:
+                self._json(400, {"success": False, "msg": "bad login", "obj": None})
+        elif self.path.endswith('/panel/api/inbounds/add'):
+            if (self.headers.get('X-CSRF-Token') == 'POSTLOGIN'
+                    and 'session=AUTH' in self.headers.get('Cookie', '')):
+                self._json(200, {"success": True, "msg": "", "obj": {"id": 7}})
+            else:
+                self.send_response(403); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *a):
+        pass
+HTTPServer(('127.0.0.1', 18093), H).serve_forever()
+PYEOF
+rm -f /tmp/f3x-stub93-paths.log
+printf '%s' "$GEN_PASS" > /tmp/f3x-expect-pass.txt
+mkdir -p /tmp/f3x-panel-93
+D=/tmp/f3x-panel-93
+python3 /tmp/f3x-stub93.py >/dev/null 2>&1 &
+STUB93_PID=$!
+sleep 1
+export PANEL_PORT=18093 PANEL_USER=paneladmin PANEL_PASS="$GEN_PASS" PANEL_SCHEME=""
+if panel_detect; then ok "panel_detect logs in with the generated credentials"; else bad "panel_detect logs in with the generated credentials"; fi
+echo '{}' > /tmp/f3x-add93.json
+RESP=$(panel_api_post "add" /tmp/f3x-add93.json)
+case "$RESP" in *'"success":true'*|*'"success": true'*) ok "panel api add works with the generated credentials" ;; *) bad "panel api add works with the generated credentials (got $RESP)" ;; esac
+# An empty base path in the result file must be skipped, not requested
+# as '//csrf-token': panel_detect falls through to /managepanel.
+printf 'XUI_USERNAME=paneladmin\nXUI_PASSWORD=%s\nXUI_PANEL_PORT=18093\nXUI_WEB_BASE_PATH=\n' "$GEN_PASS" > /tmp/f3x-result-empty-base.env
+export XUI_RESULT=/tmp/f3x-result-empty-base.env
+rm -f /tmp/f3x-stub93-paths.log
+if panel_detect; then ok "panel_detect works with an empty base path in the file"; else bad "panel_detect works with an empty base path in the file"; fi
+if grep -q '//' /tmp/f3x-stub93-paths.log 2>/dev/null; then bad "panel_detect must never request a '//' path (got [$(cat /tmp/f3x-stub93-paths.log)])"; else ok "panel_detect never requests a '//' path"; fi
+kill $STUB93_PID 2>/dev/null; wait $STUB93_PID 2>/dev/null
+unset XUI_DB XUI_BIN XUI_RESULT PANEL_PORT PANEL_USER PANEL_PASS PANEL_SCHEME
+
+# 25. The summary panel URL must never have a double slash (v0.2.4):
+# with an empty base path it ends in a single '/', with a base path it
+# is /<base>/. A fake systemctl stands in for the tunnel service.
+systemctl() { case "$*" in *is-active*) return 0 ;; *) return 1 ;; esac; }
+D=/tmp/f3x-summary; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"  # STATE is frozen from D at source time; move it with D.
+cat > "$D/state.env" <<'SHEOF'
+PANEL_HOST=panel.vpn.example.com
+TUNNEL_HOST=vpn.example.com
+VLESS_UUID=11111111-2222-3333-4444-555555555555
+VLESS_ENC=none
+XHTTP_MODE=packet-up
+PANEL_PORT=2053
+PANEL_SCHEME=https
+SHEOF
+export XUI_RESULT=/tmp/f3x-summary-result.env
+printf 'XUI_USERNAME=paneladmin\nXUI_PASSWORD=somepass123\nXUI_WEB_BASE_PATH=\n' > "$XUI_RESULT"
+# Tunnel down: direct URL, single trailing slash (scheme from state: the
+# panel serves https, so the direct URL is https too).
+SUM_OUT=$(print_summary 2>&1)
+SUM_URL=$(printf '%s\n' "$SUM_OUT" | grep '^ Panel:' | awk '{print $2}')
+if [ "$SUM_URL" = "https://<server-ip>:2053/" ]; then ok "summary URL has no double slash with an empty base (tunnel down)"; else bad "summary URL has no double slash with an empty base (tunnel down) (got [$SUM_URL])"; fi
+# Tunnel up: https panel URL, single trailing slash.
+printf 'FILTER3XUI_TUNNEL_TOKEN=tok\n' > "$D/tunnel-token.env"
+SUM_OUT=$(print_summary 2>&1)
+SUM_URL=$(printf '%s\n' "$SUM_OUT" | grep '^ Panel:' | awk '{print $2}')
+if [ "$SUM_URL" = "https://panel.vpn.example.com/" ]; then ok "summary URL has no double slash with an empty base (tunnel up)"; else bad "summary URL has no double slash with an empty base (tunnel up) (got [$SUM_URL])"; fi
+# With a base path: /<base>/, still no double slash.
+printf 'XUI_USERNAME=paneladmin\nXUI_PASSWORD=somepass123\nXUI_WEB_BASE_PATH=/RoIzEiZWm30dSgvKY2/\n' > "$XUI_RESULT"
+SUM_OUT=$(print_summary 2>&1)
+SUM_URL=$(printf '%s\n' "$SUM_OUT" | grep '^ Panel:' | awk '{print $2}')
+if [ "$SUM_URL" = "https://panel.vpn.example.com/RoIzEiZWm30dSgvKY2/" ]; then ok "summary URL is /<base>/ with a base path"; else bad "summary URL is /<base>/ with a base path (got [$SUM_URL])"; fi
+unset -f systemctl
+unset XUI_RESULT
+
+# 26. XHTTP inbound reuse on a re-run (v0.2.4): the strict port check
+# used to abort when the inbound already sat on 13088.
+export XUI_DB=/tmp/f3x-reuse.db
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, settings TEXT, stream_settings TEXT)"); db.execute("INSERT INTO inbounds VALUES(?,?,?,?)", (7, 13088, json.dumps({"decryption":"none","clients":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","flow":"","email":"main","subId":"SubId1234567890"}]}), json.dumps({"network":"xhttp","xhttpSettings":{"mode":"packet-up","path":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-vx"}}))); db.commit()'
+REUSE_OUT=$(db_inbound_on_port 13088)
+if [ "$REUSE_OUT" = "$(printf 'reuse\t7\taaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\tSubId1234567890')" ]; then
+  ok "db_inbound_on_port reports a reusable inbound with its uuid + subId"
+else
+  bad "db_inbound_on_port reports a reusable inbound with its uuid + subId (got [$REUSE_OUT])"
+fi
+if db_inbound_on_port 13089 >/dev/null 2>&1; then bad "db_inbound_on_port must be empty on a port with no inbound"; else ok "db_inbound_on_port is empty on a port with no inbound"; fi
+# The port looks busy (xray listens on it): the reuse-aware check passes.
+FAKE_SS_FILE=/tmp/f3x-ss-reuse
+ss() { cat "$FAKE_SS_FILE" 2>/dev/null || true; }
+printf 'LISTEN 0 65535 127.0.0.1:13088 0.0.0.0:* users:(("xray",pid=999,fd=3))\n' > "$FAKE_SS_FILE"
+if require_xhttp_port 13088 2>/dev/null | grep -q 'reusing the existing XHTTP inbound on :13088'; then
+  ok "require_xhttp_port passes on a busy port with a reusable inbound"
+else
+  bad "require_xhttp_port passes on a busy port with a reusable inbound"
+fi
+# A non-proven inbound on the same port is not reusable and still stops
+# the install.
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("UPDATE inbounds SET stream_settings=? WHERE id=7", (json.dumps({"network":"xhttp","xhttpSettings":{"mode":"stream-one","path":"x-vx"}}),)); db.commit()'
+REUSE_OUT=$(db_inbound_on_port 13088)
+[ "$REUSE_OUT" = "$(printf 'other\t7')" ] && ok "db_inbound_on_port reports a stream-one inbound as other" || bad "db_inbound_on_port reports a stream-one inbound as other (got [$REUSE_OUT])"
+if require_xhttp_port 13088 2>/tmp/f3x-reuse-err.out; then
+  bad "require_xhttp_port must fail on a busy port with a foreign inbound"
+else
+  ERR_OUT=$(cat /tmp/f3x-reuse-err.out)
+  case "$ERR_OUT" in *'different settings'*) ok "require_xhttp_port fails naming the foreign inbound" ;; *) bad "require_xhttp_port fails naming the foreign inbound (got [$ERR_OUT])" ;; esac
+fi
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("UPDATE inbounds SET stream_settings=? WHERE id=7", (json.dumps({"network":"xhttp","xhttpSettings":{"mode":"packet-up","path":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-vx"}}),)); db.commit()'
+# reuse_existing_inbound adopts the stored inbound into state.
+D=/tmp/f3x-reuse; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"  # STATE is frozen from D at source time; move it with D.
+export XHTTP_PORT=13088 INBOUND_ID="" VLESS_UUID="fresh-generated-uuid" CLIENT_SUBID="fresh-subid"
+if reuse_existing_inbound; then ok "reuse_existing_inbound adopts the stored inbound"; else bad "reuse_existing_inbound adopts the stored inbound"; fi
+if [ "${INBOUND_ID:-}" = "7" ] && [ "${VLESS_UUID:-}" = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee" ] && [ "${CLIENT_SUBID:-}" = "SubId1234567890" ]; then
+  ok "reuse_existing_inbound sets id + uuid + subId from the DB"
+else
+  bad "reuse_existing_inbound sets id + uuid + subId from the DB (id=[${INBOUND_ID:-}] uuid=[${VLESS_UUID:-}] sub=[${CLIENT_SUBID:-}])"
+fi
+if grep -qx 'INBOUND_ID=7' "$D/state.env" && grep -qx 'VLESS_UUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' "$D/state.env"; then
+  ok "reuse_existing_inbound persists the adopted inbound in state"
+else
+  bad "reuse_existing_inbound persists the adopted inbound in state"
+fi
+if ! reuse_existing_inbound 2>/dev/null; then bad "reuse_existing_inbound must still succeed on a second call"; else ok "reuse_existing_inbound is idempotent"; fi
+# No inbound at all: reuse returns 1.
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("DELETE FROM inbounds"); db.commit()'
+if reuse_existing_inbound 2>/dev/null; then bad "reuse_existing_inbound must fail with no inbound"; else ok "reuse_existing_inbound fails with no inbound"; fi
+# default_xhttp_port prefers the reusable inbound's port, else the first free.
+python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("INSERT INTO inbounds VALUES(?,?,?,?)", (7, 13088, json.dumps({"decryption":"none","clients":[{"id":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee","flow":"","email":"main","subId":"SubId1234567890"}]}), json.dumps({"network":"xhttp","xhttpSettings":{"mode":"packet-up","path":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee-vx"}}))); db.commit()'
+[ "$(default_xhttp_port)" = "13088" ] && ok "default_xhttp_port prefers the reusable inbound port" || bad "default_xhttp_port prefers the reusable inbound port (got [$(default_xhttp_port)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("DELETE FROM inbounds"); db.commit()'
+[ "$(default_xhttp_port)" = "13089" ] && ok "default_xhttp_port falls back to the first free port" || bad "default_xhttp_port falls back to the first free port (got [$(default_xhttp_port)])"
+unset -f ss
+unset XUI_DB XHTTP_PORT INBOUND_ID VLESS_UUID CLIENT_SUBID
 
 echo
 echo "$PASS passed, $FAIL failed"
