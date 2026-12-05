@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 — 2026-12-05
+
+- FIX: the Cloudflare API token prompt and docs now give a prefilled
+  token-creation link (permissionGroupKeys zone:read, dns:edit,
+  argotunnel:edit; accountId=*&zoneId=all; name filter3xui) — clicking
+  it opens the form with the three permissions already filled in, so
+  the user only presses Create Token and copies the token back. The
+  plain api-tokens page link is replaced everywhere.
+
 ## 0.2.0 — 2026-12-04
 
 - NEW: `install` is now the whole journey. It prompts, in order, for a

@@ -35,9 +35,10 @@ cd filter3xui-main && sudo bash install.sh install
 می‌دهد. نصب‌کننده به این ترتیب می‌پرسد:
 
 ۱. **توکن API کلادفلر** (پرامپت مخفی). فقط یک بار برای ساخت تانل و DNS
-   استفاده می‌شود و هیچ‌جا ذخیره، چاپ یا لاگ نمی‌شود. از اینجا بساز:
-   https://dash.cloudflare.com/profile/api-tokens ← Create Token ←
-   Custom token، با این دسترسی‌ها:
+   استفاده می‌شود و هیچ‌جا ذخیره، چاپ یا لاگ نمی‌شود. این لینک را باز
+   کن — سه دسترسی از قبل پر شده، فقط Create Token را بزن:
+   https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
+   با این دسترسی‌ها:
    - Zone | Zone Settings | Read
    - Zone | DNS | Edit
    - Account | Cloudflare Tunnel | Edit

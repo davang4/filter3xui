@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.0"
+FILTER3XUI_VERSION="0.2.1"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -824,12 +824,13 @@ cmd_install() {
   if [ -z "${CF_API_TOKEN:-}" ]; then
     echo "Cloudflare API token — the installer uses it once to create the"
     echo "named tunnel and both DNS records for you, then forgets it."
-    echo "Create one at https://dash.cloudflare.com/profile/api-tokens"
-    echo "  -> Create Token -> Custom token, with these permissions:"
+    echo "Open this link - it prefills the three permissions, just press"
+    echo "Create Token, then copy the token back here:"
+    echo "  https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui"
+    echo "Permissions the link prefills (all zones, all accounts):"
     echo "     Zone | Zone Settings | Read"
     echo "     Zone | DNS           | Edit"
     echo "     Account | Cloudflare Tunnel | Edit"
-    echo "  Zone Resources: Include - All zones (or the zone of your domain)."
     echo "Leave it empty if you do not have one: the tunnel can be created"
     echo "in the dashboard instead (the installer will ask for its run token)."
     ask_hidden CF_API_TOKEN "Cloudflare API token (hidden, empty to skip): "
