@@ -957,8 +957,172 @@ python3 -c 'import sqlite3,json; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.exe
 [ "$(default_xhttp_port)" = "13088" ] && ok "default_xhttp_port prefers the reusable inbound port" || bad "default_xhttp_port prefers the reusable inbound port (got [$(default_xhttp_port)])"
 python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-reuse.db"); db.execute("DELETE FROM inbounds"); db.commit()'
 [ "$(default_xhttp_port)" = "13089" ] && ok "default_xhttp_port falls back to the first free port" || bad "default_xhttp_port falls back to the first free port (got [$(default_xhttp_port)])"
-unset -f ss
-unset XUI_DB XHTTP_PORT INBOUND_ID VLESS_UUID CLIENT_SUBID
+# 27. v0.2.5: the panel login must survive a slashed base path (the live
+# v0.2.4 failure: the DB value "/PJijnbqzKZJrRqKqmS/" went verbatim into
+# install-result.env and panel_detect requested //base//csrf-token, which
+# Go 301s and curl never followed — "tried //PJijnbqzKZJrRqKqmS/").
+# 27a. write_panel_result_file strips the slashes on write.
+export XUI_RESULT=/tmp/f3x-result-slashed.env
+rm -f "$XUI_RESULT"
+write_panel_result_file "paneladmin" "somepass123" "2020" "/RoIzEiZWm30dSgvKY2/"
+if grep -qx "XUI_WEB_BASE_PATH='RoIzEiZWm30dSgvKY2'" "$XUI_RESULT"; then
+  ok "write_panel_result_file strips slashes from the base path"
+else
+  bad "write_panel_result_file strips slashes from the base path (got [$(grep XUI_WEB_BASE_PATH "$XUI_RESULT" 2>/dev/null)])"
+fi
+# 27b. panel_detect with a file ALREADY written with slashes (server 2's
+# current file) must still log in — no user edit needed. The stub serves
+# only the real base, 404s /managepanel, and 301-redirects any '//' path
+# the way Go's ServeMux does.
+cat > /tmp/f3x-stub94.py <<'PYEOF'
+import json, re
+from http.server import BaseHTTPRequestHandler, HTTPServer
+BASE = 'RoIzEiZWm30dSgvKY2'
+class H(BaseHTTPRequestHandler):
+    def _json(self, code, obj):
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps(obj).encode())
+    def _log(self):
+        with open('/tmp/f3x-stub94-paths.log', 'a') as f:
+            f.write('%s %s\n' % (self.command, self.path))
+    def _redirect_double_slash(self):
+        if '//' in self.path:
+            self.send_response(301)
+            self.send_header('Location', re.sub('/+', '/', self.path))
+            self.end_headers()
+            return True
+        return False
+    def do_GET(self):
+        self._log()
+        if self._redirect_double_slash():
+            return
+        if self.path.startswith('/managepanel'):
+            self.send_response(404); self.end_headers(); return
+        if self.path == '/' + BASE + '/csrf-token':
+            token = 'POSTLOGIN' if 'session=AUTH' in self.headers.get('Cookie', '') else 'PRELOGIN'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            if 'session=AUTH' not in self.headers.get('Cookie', ''):
+                self.send_header('Set-Cookie', 'session=FAKESESSION; Path=/')
+            self.end_headers()
+            self.wfile.write(('{"success":true,"msg":"","obj":"%s"}' % token).encode())
+        elif self.path == '/' + BASE + '/panel/api/inbounds/list':
+            if 'session=AUTH' in self.headers.get('Cookie', ''):
+                self._json(200, {"success": True, "msg": "", "obj": []})
+            else:
+                self.send_response(401); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        self._log()
+        if self._redirect_double_slash():
+            return
+        if self.path.startswith('/managepanel'):
+            self.send_response(404); self.end_headers(); return
+        ln = int(self.headers.get('Content-Length', '0'))
+        raw = self.rfile.read(ln)
+        if self.path == '/' + BASE + '/login':
+            try:
+                expect = open('/tmp/f3x-expect-pass.txt').read().strip()
+            except Exception:
+                expect = ''
+            ok = (self.headers.get('Content-Type', '').startswith('application/json')
+                  and self.headers.get('X-CSRF-Token') == 'PRELOGIN')
+            try:
+                d = json.loads(raw)
+                ok = ok and d.get('username') == 'paneladmin' and d.get('password') == expect and d.get('twoFactorCode') == ''
+            except Exception:
+                ok = False
+            if ok:
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Set-Cookie', 'session=AUTH; Path=/')
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"msg":"","obj":null}')
+            else:
+                self._json(400, {"success": False, "msg": "bad login", "obj": None})
+        elif self.path == '/' + BASE + '/panel/api/inbounds/add':
+            if (self.headers.get('X-CSRF-Token') == 'POSTLOGIN'
+                    and 'session=AUTH' in self.headers.get('Cookie', '')):
+                self._json(200, {"success": True, "msg": "", "obj": {"id": 7}})
+            else:
+                self.send_response(403); self.end_headers()
+        else:
+            self.send_response(404); self.end_headers()
+    def log_message(self, *a):
+        pass
+HTTPServer(('127.0.0.1', 18094), H).serve_forever()
+PYEOF
+printf 'somepass123' > /tmp/f3x-expect-pass.txt
+printf 'XUI_USERNAME=paneladmin\nXUI_PASSWORD=somepass123\nXUI_PANEL_PORT=18094\nXUI_WEB_BASE_PATH=/RoIzEiZWm30dSgvKY2/\n' > /tmp/f3x-result-slashed94.env
+rm -f /tmp/f3x-stub94-paths.log
+mkdir -p /tmp/f3x-panel-94
+D=/tmp/f3x-panel-94
+python3 /tmp/f3x-stub94.py >/dev/null 2>&1 &
+STUB94_PID=$!
+sleep 1
+export XUI_RESULT=/tmp/f3x-result-slashed94.env PANEL_PORT=18094 PANEL_USER=paneladmin PANEL_PASS='somepass123' PANEL_SCHEME=""
+if panel_detect; then ok "panel_detect logs in with a slashed base path in the file"; else bad "panel_detect logs in with a slashed base path in the file"; fi
+if grep -q '//' /tmp/f3x-stub94-paths.log 2>/dev/null; then bad "panel_detect must never request a '//' path with a slashed file (got [$(cat /tmp/f3x-stub94-paths.log)])"; else ok "panel_detect never requests a '//' path with a slashed file"; fi
+echo '{}' > /tmp/f3x-add94.json
+RESP=$(panel_api_post "add" /tmp/f3x-add94.json)
+case "$RESP" in *'"success":true'*|*'"success": true'*) ok "panel api add works after a slashed-base login" ;; *) bad "panel api add works after a slashed-base login (got $RESP)" ;; esac
+# 27b2. A double-slash URL that reaches the panel anyway must still log
+# in: the 301 is followed (-L) and the POST keeps its method (--post301).
+rm -f /tmp/f3x-stub94-paths.log
+if panel_login "/RoIzEiZWm30dSgvKY2/"; then ok "panel_login follows a 301 redirect and keeps the POST"; else bad "panel_login follows a 301 redirect and keeps the POST"; fi
+if grep -q '//' /tmp/f3x-stub94-paths.log 2>/dev/null; then ok "the redirect test really exercised double-slash URLs"; else bad "the redirect test really exercised double-slash URLs (no '//' in [$(cat /tmp/f3x-stub94-paths.log 2>/dev/null)])"; fi
+kill $STUB94_PID 2>/dev/null; wait $STUB94_PID 2>/dev/null
+unset XUI_RESULT PANEL_PORT PANEL_USER PANEL_PASS PANEL_SCHEME
+# 27c. tunnel_registered: a tunnel connected from an earlier run must
+# report as registered even when the registration line is far back in
+# the journal (the live v0.2.4 failure: the API showed the tunnel
+# healthy, but the last-50-lines grep found nothing and the install
+# warned "tunnel has not registered yet").
+systemctl() {
+  case "$*" in
+    *is-active*filter3xui-tunnel*) return 0 ;;
+    *show*MainPID*) printf '1234\n' ;;
+    *) return 0 ;;
+  esac
+}
+journalctl() {
+  case "$*" in
+    *"_PID=1234"*) printf 'Dec 05 19:27:43 linux cloudflared[1234]: Registered tunnel connection\n' ;;
+    *) for _ in $(seq 1 60); do printf 'Dec 05 19:38:01 linux cloudflared[1234]: INF Connection established\n'; done ;;
+  esac
+}
+if tunnel_registered; then ok "tunnel_registered sees an old registration via the current PID"; else bad "tunnel_registered sees an old registration via the current PID"; fi
+# The tail alone must NOT find it (the old check's flaw): the 60 filler
+# lines above hold no registration line.
+if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then bad "tail-only check must miss the old registration (test setup broken)"; else ok "tail-only check misses the old registration (the old check's flaw)"; fi
+# Fallback: MainPID unreadable, the last-500-lines search still finds it.
+systemctl() {
+  case "$*" in
+    *is-active*filter3xui-tunnel*) return 0 ;;
+    *show*MainPID*) printf '' ;;
+    *) return 0 ;;
+  esac
+}
+journalctl() { printf 'Dec 05 19:27:43 linux cloudflared[1234]: Registered tunnel connection\n'; }
+if tunnel_registered; then ok "tunnel_registered falls back to the journal tail without a PID"; else bad "tunnel_registered falls back to the journal tail without a PID"; fi
+# Never registered: false, and the wait gives up instead of hanging.
+journalctl() { printf 'Dec 05 19:38:01 linux cloudflared[1234]: INF starting up\n'; }
+if tunnel_registered; then bad "tunnel_registered must fail when nothing registered"; else ok "tunnel_registered fails when nothing registered"; fi
+if wait_tunnel_registered 2; then bad "wait_tunnel_registered must give up when nothing registers"; else ok "wait_tunnel_registered gives up when nothing registers"; fi
+# Slow registration: the first poll sees nothing, the second sees the
+# line — the wait must keep polling instead of failing on the first try.
+rm -f /tmp/f3x-journal-calls
+journalctl() {
+  n=$(cat /tmp/f3x-journal-calls 2>/dev/null || echo 0)
+  n=$((n+1)); printf '%s' "$n" > /tmp/f3x-journal-calls
+  if [ "$n" -ge 2 ]; then printf 'Dec 05 19:38:04 linux cloudflared[1234]: Registered tunnel connection\n'; else printf 'Dec 05 19:38:02 linux cloudflared[1234]: INF starting up\n'; fi
+}
+if wait_tunnel_registered 3; then ok "wait_tunnel_registered polls until a slow registration appears"; else bad "wait_tunnel_registered polls until a slow registration appears"; fi
+unset -f systemctl journalctl
+rm -f /tmp/f3x-journal-calls
 
 echo
 echo "$PASS passed, $FAIL failed"

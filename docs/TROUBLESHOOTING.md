@@ -129,6 +129,14 @@ and paste the token from Tunnels → filter3xui → Configure), or the
 tunnel's public hostname has no ingress rule (dashboard → the tunnel →
 Public Hostname → `<hostname>` → `http://127.0.0.1:<xhttp-port>`; the
 panel hostname must have one too, pointing at the panel port).
+Since 0.2.5 the installer and `status` no longer grep only the last
+50 / 100 journal lines for the registration line: it is logged once,
+at process start, so a tunnel connected from an earlier run was
+wrongly reported as failed ("tunnel has not registered yet" while the
+API showed it healthy). The check now looks at the current cloudflared
+process's own journal entries, and the install waits up to 60s. If it
+still warns, the tunnel really has not connected — check the token and
+the ingress rules above.
 
 ## The client never connects, but the tunnel is up
 
@@ -174,3 +182,17 @@ checked, so the 403 does not mean a wrong password. The installer
 (v0.1.4+) mints a CSRF token first (GET /<base>/csrf-token) and POSTs a
 JSON body with the X-CSRF-Token header. Re-run the one-line install to
 repair an install whose inbound was never created for this reason.
+
+## Panel API login fails: "could not log in ... (tried //.../ and /managepanel)"
+
+A v0.2.4 bug, fixed in 0.2.5: when the installer rebuilt
+install-result.env from the 3x-ui DB, it wrote the web base path
+verbatim, WITH slashes ("/base/"), while the upstream installer writes
+it without. The login then requested `//base//csrf-token`, which Go's
+web server 301-redirects and curl never followed, so no token was
+minted and both the real base path and /managepanel failed. Since
+0.2.5 the file is written without slashes, the login reads the base
+path stripped, and every panel call follows redirects — so a file
+already written with slashes (by a 0.2.4 run) still logs in on the
+next run with no edit. Upgrade to 0.2.5 (re-run the one-command
+install); do not edit the file by hand.

@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.5 — 2026-12-05
+
+- FIX: the panel API login failed on a pre-existing install ("could not
+  log in to the 3x-ui panel API (tried //PJijnbqzKZJrRqKqmS/ and
+  /managepanel)"). v0.2.4's rebuild of install-result.env wrote the
+  DB's webBasePath verbatim, WITH slashes ("/base/"), while the
+  upstream installer writes it without; panel_detect then used the raw
+  value and requested //base//csrf-token, which Go 301-redirects and
+  curl never followed, so no token was ever minted. Belt and braces:
+  write_panel_result_file now strips leading/trailing slashes before
+  writing (matching the upstream format), panel_detect reads the base
+  path through panel_base_path() (stripped) so a file already written
+  with slashes still logs in on the next run with no user edit, and
+  every panel curl call follows redirects (-L, with --post301 on the
+  POSTs so a redirect keeps the method instead of resending as GET).
+- FIX: a healthy tunnel was reported as failed. start_tunnel_service
+  and `status` grepped only the last 50 / 100 journal lines for
+  "Registered tunnel connection", but that line is logged once, at
+  process start — a tunnel connected from an earlier run has it far
+  back in the journal, so the install warned "tunnel has not
+  registered yet" while the API showed the tunnel healthy with 4
+  connections. The check now scopes the journal search to the current
+  cloudflared process (MainPID), so an old registration still counts,
+  with a 500-line tail as fallback; the wait is 60s instead of 30s and
+  passes immediately when the tunnel is already connected.
+
 ## 0.2.4 — 2026-12-05
 
 - FIX: the tunnel ingress re-PUT failed with "Missing X-Auth-Key,

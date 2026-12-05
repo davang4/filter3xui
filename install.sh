@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.4"
+FILTER3XUI_VERSION="0.2.5"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -386,6 +386,12 @@ write_panel_result_file() {
   # are single-quoted (the username comes from the DB and may hold
   # shell-special characters); the file is sourced, so this is safe.
   local user="$1" pass="$2" port="$3" base="$4"
+  # The DB stores the base path WITH slashes ("/base/"); the upstream
+  # installer writes it WITHOUT. Strip them so every reader sees the
+  # upstream format (proven 2026-12-05: a slashed value made panel_detect
+  # request //base//csrf-token, which Go 301s and curl without -L never
+  # follows, so the login failed).
+  base=${base#/}; base=${base%/}
   {
     printf 'XUI_USERNAME=%s\n' "'${user//\'/\'\\\'\'}'"
     printf 'XUI_PASSWORD=%s\n' "'${pass//\'/\'\\\'\'}'"
@@ -655,24 +661,29 @@ login_body() {
 }
 
 panel_login() {
+  # -L (+ --post301 on the POSTs): a redirect must never break the
+  # login. Go's ServeMux 301s a double-slash path, and a panel behind a
+  # path prefix may redirect too; without -L the token GET returns an
+  # empty body, and without --post301 the login POST would be resent as
+  # a GET after the redirect.
   local base="$1" code token body csrf_resp
   COOKIE_JAR="$D/.cookie.$$"
   CSRF_TOKEN=""
   rm -f "$COOKIE_JAR"
-  csrf_resp=$(curl -sk -c "$COOKIE_JAR" \
+  csrf_resp=$(curl -skL -c "$COOKIE_JAR" \
     "$(panel_url "/$base/csrf-token")" 2>/dev/null || true)
   token=$(parse_csrf_token "$csrf_resp")
   [ -n "$token" ] || return 1
   CSRF_TOKEN="$token"
   body=$(login_body)
-  code=$(curl -sk -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
+  code=$(curl -skL --post301 -c "$COOKIE_JAR" -b "$COOKIE_JAR" -o "$D/.login.out" -w '%{http_code}' -X POST \
     -H 'Content-Type: application/json' -H "X-CSRF-Token: $CSRF_TOKEN" \
     --data "$body" \
     "$(panel_url "/$base/login")" 2>/dev/null || echo "000")
   [ "$code" = "200" ] && [ -s "$COOKIE_JAR" ] && grep -q '"success"[[:space:]]*:[[:space:]]*true' "$D/.login.out" || return 1
   # The session changes on login: mint a fresh token for later API calls.
   # The pre-login token is not valid for them (proven on a live panel).
-  csrf_resp=$(curl -sk -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
+  csrf_resp=$(curl -skL -b "$COOKIE_JAR" -c "$COOKIE_JAR" \
     "$(panel_url "/$base/csrf-token")" 2>/dev/null || true)
   token=$(parse_csrf_token "$csrf_resp")
   [ -n "$token" ] && CSRF_TOKEN="$token"
@@ -682,7 +693,7 @@ panel_login() {
 panel_list_ok() {
   local base="$1" path out
   for path in "panel/api/inbounds/list" "panel/inbound/list"; do
-    out=$(curl -sk -b "$COOKIE_JAR" \
+    out=$(curl -skL -b "$COOKIE_JAR" \
       "$(panel_url "/$base/$path")" 2>/dev/null || true)
     if printf '%s' "$out" | grep -q '"success"[[:space:]]*:[[:space:]]*true'; then
       PANEL_API_BASE="$base/${path%/list}"
@@ -705,7 +716,13 @@ panel_detect() {
   # The panel port is the one the install already proved (from state),
   # not blindly the file's: on a re-install the upstream installer keeps
   # the old webPort while the file may hold the requested one.
-  PANEL_PORT=${PANEL_PORT:-$XUI_PANEL_PORT}; WEBPATH=$XUI_WEB_BASE_PATH
+  PANEL_PORT=${PANEL_PORT:-$XUI_PANEL_PORT}
+  # Never use the raw file value: it may hold slashes ("/base/") when
+  # v0.2.4 wrote it from the DB, and panel_url "/$base/..." would then
+  # double the slash (proven 2026-12-05: the login failed with
+  # "tried //PJijnbqzKZJrRqKqmS/"). panel_base_path() strips them, so a
+  # file already written with slashes still logs in on the next run.
+  WEBPATH=$(panel_base_path)
   # The panel may serve HTTPS only (pre-existing install with SSL):
   # detect the scheme here when wait_panel did not already set it.
   [ -n "${PANEL_SCHEME:-}" ] || PANEL_SCHEME=$(panel_scheme "$PANEL_PORT" || echo "http")
@@ -723,7 +740,9 @@ panel_detect() {
 panel_api_post() {
   # panel_api_post <endpoint-suffix> <json-file> — prints response body.
   # Unsafe requests need the CSRF token header (cookie-based session).
-  curl -sk -b "$COOKIE_JAR" -H 'Content-Type: application/json' \
+  # -L --post301: a redirect (e.g. Go's 301 for a double-slash path)
+  # must keep the POST, or the add call is resent as a GET and fails.
+  curl -skL --post301 -b "$COOKIE_JAR" -H 'Content-Type: application/json' \
     -H "X-CSRF-Token: $CSRF_TOKEN" \
     -X POST --data @"$2" \
     "$(panel_url "/$PANEL_API_BASE/$1")" 2>/dev/null
@@ -1091,6 +1110,41 @@ print_summary() {
   echo "=================================================="
 }
 
+tunnel_registered() {
+  # tunnel_registered — true when the tunnel service is active and its
+  # current cloudflared process has registered with Cloudflare. The
+  # registration line is logged once, at process start, so a fixed-size
+  # journal tail misses it when the service has been connected for a
+  # while (proven 2026-12-05: the API showed the tunnel healthy with 4
+  # connections, but the last-50-lines grep found no registration line
+  # and the install warned "tunnel has not registered yet"). Scope the
+  # search to the current process's journal entries (MainPID), so an old
+  # registration still counts; fall back to the last 500 lines when the
+  # PID cannot be read.
+  local pid
+  systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null || return 1
+  pid=$(systemctl show -p MainPID --value filter3xui-tunnel.service 2>/dev/null || echo "")
+  case "$pid" in ''|0) ;;
+    *)
+      journalctl -u filter3xui-tunnel.service "_PID=$pid" --no-pager 2>/dev/null | grep -q "Registered tunnel connection" && return 0
+      ;;
+  esac
+  journalctl -u filter3xui-tunnel.service --no-pager -n 500 2>/dev/null | grep -q "Registered tunnel connection"
+}
+
+wait_tunnel_registered() {
+  # wait_tunnel_registered [tries] — true once tunnel_registered passes;
+  # polls every 2s (default 30 tries = 60s). A tunnel already connected
+  # from an earlier run passes on the first poll instead of waiting for
+  # a fresh registration line that will never come.
+  local tries="${1:-30}" i
+  for i in $(seq 1 "$tries"); do
+    tunnel_registered && return 0
+    sleep 2
+  done
+  return 1
+}
+
 start_tunnel_service() {
   # Writes the tunnel systemd unit from ~/filter3xui/tunnel-token.env and
   # starts it; waits until the tunnel registers with Cloudflare.
@@ -1114,12 +1168,7 @@ WantedBy=multi-user.target
 EOF
   systemctl daemon-reload
   systemctl enable --now filter3xui-tunnel.service || systemctl restart filter3xui-tunnel.service
-  local ok=""
-  for _ in $(seq 1 15); do
-    sleep 2
-    if journalctl -u filter3xui-tunnel.service --no-pager -n 50 2>/dev/null | grep -q "Registered tunnel connection"; then ok="yes"; break; fi
-  done
-  if [ -n "$ok" ]; then
+  if wait_tunnel_registered 30; then
     info "tunnel connected: $TUNNEL_HOST -> 127.0.0.1:${XHTTP_PORT:-13088}"
   else
     warn "tunnel has not registered yet — check: journalctl -u filter3xui-tunnel.service -n 30"
@@ -1477,7 +1526,7 @@ cmd_status() {
   fi
   systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; check "tunnel service" "$?"
   if systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; then
-    journalctl -u filter3xui-tunnel.service --no-pager -n 100 2>/dev/null | grep -q "Registered tunnel connection"
+    tunnel_registered
     check "tunnel registered with Cloudflare" "$?"
   fi
   [ "$fail_count" -eq 0 ] && echo "All checks passed." || echo "$fail_count check(s) failed."
