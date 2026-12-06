@@ -1243,7 +1243,9 @@ python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-subpath.db"); db.execut
 python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-subpath.db"); db.execute("UPDATE settings SET value=? WHERE key=?", ("/SlAsHeD/", "subPath")); db.commit()'
 [ "$(db_sub_path)" = "SlAsHeD" ] && ok "db_sub_path strips slashes" || bad "db_sub_path strips slashes (got [$(db_sub_path)])"
 python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-subpath.db"); db.execute("DELETE FROM settings WHERE key=\"subPath\""); db.commit()'
-[ -z "$(db_sub_path)" ] && ok "db_sub_path is empty without a value" || bad "db_sub_path is empty without a value (got [$(db_sub_path)])"
+[ "$(db_sub_path)" = "sub" ] && ok "db_sub_path defaults to sub without a value" || bad "db_sub_path defaults to sub without a value (got [$(db_sub_path)])"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-subpath.db"); db.execute("INSERT INTO settings VALUES(?,?)", ("subPath","")); db.commit()'
+[ "$(db_sub_path)" = "sub" ] && ok "db_sub_path defaults to sub on an empty value" || bad "db_sub_path defaults to sub on an empty value (got [$(db_sub_path)])"
 unset XUI_DB
 # 29b. sibling_host derives the second-level sibling name.
 [ "$(sibling_host "x3.example.com" "sub")" = "x3sub.example.com" ] && ok "sibling_host derives the sub hostname" || bad "sibling_host derives the sub hostname (got [$(sibling_host "x3.example.com" "sub")])"

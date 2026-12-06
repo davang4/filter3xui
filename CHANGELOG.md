@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.3 — 2026-12-06
+
+- FIX: the rewrite service returned 502 for every sub fetch when the
+  panel never stored a subPath. The live panel had subPort=2097 but NO
+  subPath row at all (it uses its own default "/sub/"), so
+  read_panel_config yielded "" and the handler sent a silent 502 "no
+  subscription path in the panel DB" — silent because that 502 wrote
+  nothing to stderr, so the journal stayed empty while the sub kept
+  failing (proven live 2026-12-06). Now read_panel_config defaults a
+  missing/empty subPath to "sub" (the panel's own default), the
+  installer's db_sub_path helper does the same, and sub_uri_base keeps
+  its /sub/ fallback — all three agree, so a panel that never stored
+  subPath gets a working subscription instead of a 502.
+- FIX: `_env` in sub_rewrite.py returned an EMPTY env value as "" instead
+  of the default, so a hand-made unit file with F3X_XUI_DB= made the
+  service open a temp DB with no tables ("no such table: inbounds",
+  proven live 2026-12-06). `_env` now returns the default when the
+  value is missing OR empty.
+- FIX: the handler's 502s for a missing subscription config and for a
+  missing XHTTP inbound now write one line to stderr (like the DB-read
+  failure already did), so a silent 502 is diagnosable from the
+  journal instead of leaving an empty log.
+- Tests: a stub DB with no subPath row (the service returns the config,
+  not 502), a stub DB with an empty subPath value, an empty F3X_XUI_DB
+  env falling back to /etc/x-ui/x-ui.db, and the missing-config 502 now
+  being logged to stderr (plus the missing-inbound 502).
+
 ## 0.4.2 — 2026-12-06
 
 - NEW: the panel's own subscription URL now works — copy it from the

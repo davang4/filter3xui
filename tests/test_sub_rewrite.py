@@ -3,6 +3,7 @@
 (except localhost), no live server. Run: python3 tests/test_sub_rewrite.py
 Exits 0 when every check passes; prints one line per check."""
 import base64
+import io
 import json
 import os
 import sqlite3
@@ -49,6 +50,25 @@ def b64(text):
 
 
 # --- pure functions -------------------------------------------------------
+# v0.4.3: an env value that is present but EMPTY (e.g. F3X_XUI_DB=
+# written by a hand-made unit file) must fall back to the default —
+# the live 2026-12-06 case opened a temp DB with no tables and every
+# fetch 502d with "no such table: inbounds".
+os.environ["F3X_XUI_DB"] = ""
+check("an empty F3X_XUI_DB falls back to the panel DB path",
+      sub_rewrite._env("F3X_XUI_DB", "/etc/x-ui/x-ui.db")
+      == "/etc/x-ui/x-ui.db")
+del os.environ["F3X_XUI_DB"]
+check("an unset F3X_XUI_DB falls back to the panel DB path",
+      sub_rewrite._env("F3X_XUI_DB", "/etc/x-ui/x-ui.db")
+      == "/etc/x-ui/x-ui.db")
+os.environ["F3X_XUI_DB"] = "/tmp/some.db"
+check("a set F3X_XUI_DB is kept",
+      sub_rewrite._env("F3X_XUI_DB", "/etc/x-ui/x-ui.db") == "/tmp/some.db")
+del os.environ["F3X_XUI_DB"]
+check("_env keeps an empty default when unset",
+      sub_rewrite._env("F3X_XUI_DB") == "")
+
 check("decode_sub_body decodes a base64 body",
       sub_rewrite.decode_sub_body(b64(PANEL_LINK)) == PANEL_LINK)
 check("decode_sub_body keeps a raw body",
@@ -154,17 +174,62 @@ except Exception:
     check("read_panel_config raises on a missing DB", True)
 
 
+def make_panel_db(path, sub_port="2097", sub_path="AbCdEfGhIjKlMnOp",
+                  with_inbound=True):
+    """A fake panel DB. sub_port=None omits the subPort row,
+    sub_path=None omits the subPath row, sub_path="" stores an empty
+    subPath value, with_inbound=False leaves the inbounds table empty."""
+    if os.path.exists(path):
+        os.remove(path)
+    d = sqlite3.connect(path)
+    d.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+    if sub_port is not None:
+        d.execute("INSERT INTO settings VALUES(?,?)", ("subPort", sub_port))
+    if sub_path is not None:
+        d.execute("INSERT INTO settings VALUES(?,?)", ("subPath", sub_path))
+    d.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, "
+              "protocol TEXT, settings TEXT, stream_settings TEXT)")
+    if with_inbound:
+        d.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
+                  (9, 13088, "vless", json.dumps(settings),
+                   json.dumps(stream)))
+    d.commit()
+    d.close()
+
+
+# v0.4.3: the live panel had subPort but NO subPath row (it uses its own
+# default "/sub/"). The service must default a missing/empty subPath
+# to "sub" and return the config, not a silent 502.
+DB_NOSUBPATH = "/tmp/f3x-subrewrite-nosubpath.db"
+make_panel_db(DB_NOSUBPATH, sub_path=None)
+cfg_np = sub_rewrite.read_panel_config(DB_NOSUBPATH, "9", "13088")
+check("read_panel_config defaults a missing subPath to 'sub'",
+      cfg_np == {"sub_port": "2097", "sub_path": "sub",
+                 "xhttp_path": SHARED_PATH, "xhttp_mode": "packet-up"})
+DB_EMPTYSUBPATH = "/tmp/f3x-subrewrite-emptysubpath.db"
+make_panel_db(DB_EMPTYSUBPATH, sub_path="")
+cfg_es = sub_rewrite.read_panel_config(DB_EMPTYSUBPATH, "9", "13088")
+check("read_panel_config defaults an empty subPath to 'sub'",
+      cfg_es["sub_path"] == "sub"
+      and cfg_es["xhttp_path"] == SHARED_PATH)
+
+
 # --- end to end: stub panel sub server + the rewrite service ------------
 class StubPanel(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
     def do_GET(self):
-        if self.path == "/AbCdEfGhIjKlMnOp/UNKNOWN-SUBID":
-            self.send_response(404)
-            self.end_headers()
-            return
-        if self.path.startswith("/AbCdEfGhIjKlMnOp/"):
+        # Serves both the configured subPath and the panel's default
+        # "/sub/" (a panel that never stored subPath): the rewrite
+        # service fetches from whichever path the DB (or its default)
+        # says, so the stub must answer both.
+        parts = [p for p in self.path.split("/") if p]
+        if len(parts) == 2 and parts[0] in ("AbCdEfGhIjKlMnOp", "sub"):
+            if parts[1] == "UNKNOWN-SUBID":
+                self.send_response(404)
+                self.end_headers()
+                return
             body = b64(PANEL_LINK + "\n" + ws_link + "\n").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -288,6 +353,55 @@ with open("/tmp/f3x-geoip-cache/geoip-ir.srs", "wb") as f:
 status, body, headers = get("/geoip-ir.srs")
 check("geoip-ir.srs serves the cached file",
       status == 200 and body == b"FAKE-SRS-BYTES")
+
+# v0.4.3 end to end: a missing/empty subPath must return the config,
+# not a 502. The service reads F3X_XUI_DB on every fetch, so switch
+# it to the no-subPath DBs (pointing their subPort at the stub panel
+# first) and switch it back afterwards.
+for _db in (DB_NOSUBPATH, DB_EMPTYSUBPATH):
+    _d = sqlite3.connect(_db)
+    _d.execute("UPDATE settings SET value=? WHERE key=?",
+               (str(panel_port), "subPort"))
+    _d.commit()
+    _d.close()
+os.environ["F3X_XUI_DB"] = DB_NOSUBPATH
+status, body, headers = get("/sub/AAAAAAAAAAAAAAAA")
+check("a missing subPath row still returns the config (default /sub/)",
+      status == 200
+      and b"@vpn.example.com:443?" in base64.b64decode(body)
+      and b"security=tls" in base64.b64decode(body))
+os.environ["F3X_XUI_DB"] = DB_EMPTYSUBPATH
+status, body, headers = get("/sub/AAAAAAAAAAAAAAAA")
+check("an empty subPath value still returns the config (default /sub/)",
+      status == 200
+      and b"@vpn.example.com:443?" in base64.b64decode(body))
+os.environ["F3X_XUI_DB"] = DB
+
+# v0.4.3: a 502 for a missing subscription config must be logged to
+# stderr instead of staying silent (the live 2026-12-06 journal was
+# empty while every fetch 502d). A DB with no subPort row hits that
+# branch; a DB with no inbound hits the missing-inbound branch.
+DB_NOPORT = "/tmp/f3x-subrewrite-noport.db"
+make_panel_db(DB_NOPORT, sub_port=None, sub_path=None)
+DB_NOINBOUND = "/tmp/f3x-subrewrite-noinbound.db"
+make_panel_db(DB_NOINBOUND, with_inbound=False)
+for _db, _label, _want in ((DB_NOPORT, "no subPort row",
+                             "no subscription path"),
+                            (DB_NOINBOUND, "no inbound",
+                             "no XHTTP inbound")):
+    os.environ["F3X_XUI_DB"] = _db
+    _old_err = sys.stderr
+    sys.stderr = io.StringIO()
+    try:
+        status, body, headers = get("/sub/AAAAAAAAAAAAAAAA")
+        _logged = sys.stderr.getvalue()
+    finally:
+        sys.stderr = _old_err
+    check("a DB with %s gives a 502" % _label,
+          status == 502 and b"subscription unavailable" in body)
+    check("the 502 for %s is logged to stderr" % _label,
+          _want in _logged)
+os.environ["F3X_XUI_DB"] = DB
 
 # The upstream fetch failing gives a clear 502. Shut the stub panel
 # server down AND close its socket, so the next connection is refused

@@ -96,7 +96,11 @@ PASSTHROUGH_HEADERS = [
 
 
 def _env(name, default=""):
-    return os.environ.get(name, default)
+    # An env value that is present but EMPTY (e.g. F3X_XUI_DB= written
+    # by a hand-made unit file) means "unset": fall back to the
+    # default, or the service opens a temp DB with no tables and every
+    # fetch 502s.
+    return os.environ.get(name) or default
 
 
 def decode_sub_body(body):
@@ -325,12 +329,17 @@ def _setting(db, key):
 def read_panel_config(db_path, inbound_id="", xhttp_port=""):
     """Read the live panel config from the 3x-ui DB: the subscription
     server's port + base path, and the XHTTP inbound's shared path +
-    mode. Returns a dict; missing values are "". Raises on a missing
-    or unreadable DB so the caller can answer 502."""
+    mode. Returns a dict; a missing/empty subPath defaults to "sub"
+    (the panel's own default for a panel that never stored it), other
+    missing values are "". Raises on a missing or unreadable DB so the
+    caller can answer 502."""
     db = sqlite3.connect(db_path)
     try:
         sub_port = _setting(db, "subPort")
-        sub_path = str(_setting(db, "subPath") or "").strip("/")
+        # A panel that never stored subPath uses its own default
+        # "/sub/" — match it instead of yielding "" (which made the
+        # handler send a silent 502 for a healthy panel).
+        sub_path = str(_setting(db, "subPath") or "").strip("/") or "sub"
         if inbound_id and str(inbound_id).isdigit():
             row = db.execute(
                 "SELECT settings, stream_settings FROM inbounds WHERE id=?",
@@ -493,9 +502,15 @@ class Handler(BaseHTTPRequestHandler):
             self._send(502, "subscription unavailable: panel DB unreadable\n")
             return
         if not cfg["sub_port"] or not cfg["sub_path"]:
+            sys.stderr.write(
+                "filter3xui-sub: no subscription path in the panel DB "
+                "(sub_port=%r sub_path=%r)\n"
+                % (cfg["sub_port"], cfg["sub_path"]))
             self._send(502, "subscription unavailable: no subscription path in the panel DB\n")
             return
         if not cfg["xhttp_path"]:
+            sys.stderr.write(
+                "filter3xui-sub: no XHTTP inbound in the panel DB\n")
             self._send(502, "subscription unavailable: no XHTTP inbound in the panel DB\n")
             return
         if parts[0] == "sub":

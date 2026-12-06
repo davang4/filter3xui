@@ -19,7 +19,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.4.2"
+FILTER3XUI_VERSION="0.4.3"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -258,7 +258,10 @@ PYEOF
 
 db_sub_path() {
   # db_sub_path — prints the subscription base path stored in the 3x-ui
-  # DB (settings.subPath), without slashes, or nothing. The panel's
+  # DB (settings.subPath), without slashes. When the panel never stored
+  # one, prints "sub": the panel defaults a missing subPath to "/sub/",
+  # so callers must not get an empty path from a healthy panel. Prints
+  # nothing only when the DB itself is unreadable. The panel's
   # subscription is fetched at /<subPath>/<subId> on the sub server, so
   # the rewrite service needs this exact value to fetch it from
   # the panel's sub server on localhost. Same value shapes as db_sub_port: a plain string or a
@@ -269,6 +272,7 @@ import json, os, sqlite3
 try:
     db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
     row = db.execute("SELECT value FROM settings WHERE key='subPath'").fetchone()
+    v = ""
     if row and row[0] is not None:
         v = row[0]
         try:
@@ -279,7 +283,7 @@ try:
                 v = j
         except Exception:
             pass
-        print(str(v).strip("/"))
+    print(str(v).strip("/") or "sub")
 except Exception:
     pass
 PYEOF
