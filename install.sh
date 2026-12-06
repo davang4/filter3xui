@@ -17,7 +17,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.4.0"
+FILTER3XUI_VERSION="0.4.1"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -662,7 +662,7 @@ EOF
     fi
     sleep 1
   done
-  warn "subscription rewrite service did not answer on 127.0.0.1:$SUB_REWRITE_PORT — check: journalctl -u filter3xui-sub.service -n 30"
+  fail "subscription rewrite service did not answer on 127.0.0.1:$SUB_REWRITE_PORT — check: journalctl -u filter3xui-sub.service -n 30"
   return 1
 }
 
@@ -815,6 +815,63 @@ wait_panel() {
     sleep 1
   done
   return 1
+}
+
+start_xui() {
+  # start_xui — start x-ui LOUDLY and prove the panel answers. The
+  # v0.4.0 installer stopped x-ui in step 5 (credential reset / sub-port
+  # setup) and its start was silent (2>/dev/null): when the start
+  # failed, wait_panel failed, the install returned 1, and step 9
+  # (deploy_sub_service) was never reached — leaving x-ui stopped, no
+  # XHTTP inbound, and no rewrite service, while only the tunnel stayed
+  # up (proven live 2026-12-06; the user started x-ui by hand and it
+  # worked, so the panel and DB were fine). This helper never hides a
+  # start failure: it prints the systemctl output and the journal tail
+  # and returns 1, and it never returns success with x-ui stopped.
+  local out rc=1
+  out=$(systemctl enable --now x-ui.service 2>&1) && rc=0
+  if [ "$rc" -ne 0 ]; then
+    [ -n "$out" ] && printf '%s\n' "$out" >&2
+    out=$(systemctl restart x-ui.service 2>&1) && rc=0 || { [ -n "$out" ] && printf '%s\n' "$out" >&2; }
+  fi
+  if [ "$rc" -ne 0 ] || ! systemctl is-active --quiet x-ui.service 2>/dev/null; then
+    fail "could not start x-ui.service — the panel is stopped. Last journal lines:"
+    journalctl -u x-ui.service --no-pager -n 20 >&2 || true
+    fail "start it by hand and check the log: sudo systemctl start x-ui.service ; journalctl -u x-ui.service -n 50"
+    return 1
+  fi
+  wait_panel "${PANEL_PORT:-2053}" || {
+    fail "3x-ui panel did not answer on :${PANEL_PORT:-2053} after start — last journal lines:"
+    journalctl -u x-ui.service --no-pager -n 20 >&2 || true
+    return 1
+  }
+  return 0
+}
+
+verify_services() {
+  # verify_services — the installer's final check (v0.4.1): every
+  # service the install needs must be up before the install reports
+  # success. A re-run that left x-ui stopped (v0.4.0) only showed up in
+  # `status` afterwards; this gate catches it at install time. Returns
+  # 1 (loud) when the panel or the rewrite service is down.
+  local bad=0
+  if ! systemctl is-active --quiet x-ui.service 2>/dev/null; then
+    fail "final check: x-ui.service is not active — the panel is stopped (start it: sudo systemctl start x-ui.service)"
+    bad=1
+  elif ! wait_panel "${PANEL_PORT:-2053}" 2>/dev/null; then
+    fail "final check: the panel does not answer on :${PANEL_PORT:-2053} (check: journalctl -u x-ui.service -n 30)"
+    bad=1
+  fi
+  if [ -n "${SUB_REWRITE_PORT:-}" ]; then
+    if ! systemctl is-active --quiet filter3xui-sub.service 2>/dev/null; then
+      fail "final check: filter3xui-sub.service is not active — subscriptions will not work (retry: sudo filter3xui deploy-sub)"
+      bad=1
+    elif [ "$(curl -s --max-time 5 "http://127.0.0.1:$SUB_REWRITE_PORT/health" 2>/dev/null)" != "ok" ]; then
+      fail "final check: the rewrite service does not answer /health on :$SUB_REWRITE_PORT (check: journalctl -u filter3xui-sub.service -n 30)"
+      bad=1
+    fi
+  fi
+  [ "$bad" -eq 0 ]
 }
 
 require_tunnel_host() {
@@ -1763,7 +1820,15 @@ cmd_install() {
   # prove the panel answers before doing anything else.
   systemctl stop x-ui.service 2>/dev/null || true
   reset_panel_credentials
-  set_db_sub_port "$SUB_PORT" || return 1
+  if ! set_db_sub_port "$SUB_PORT"; then
+    # Guard (v0.4.1): x-ui was stopped above for the credential reset /
+    # port setup. Never leave it stopped: restart it (best effort)
+    # before aborting, so a failed install does not take the panel and
+    # the inbound down with it (proven live 2026-12-06).
+    systemctl start x-ui.service 2>/dev/null || systemctl restart x-ui.service 2>/dev/null || true
+    fail "could not write the subscription port to the 3x-ui DB"
+    return 1
+  fi
   # The panel port is whatever the DB says, not what was requested: the
   # upstream installer keeps an existing install's webPort. Read it back
   # and use it for everything downstream (wait, ingress, summary).
@@ -1782,8 +1847,7 @@ cmd_install() {
       warn "panel is on :$PANEL_PORT but the dashboard tunnel points at :$requested_panel_port — update the panel public hostname in the dashboard to ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
     fi
   fi
-  systemctl enable --now x-ui.service 2>/dev/null || systemctl restart x-ui.service
-  wait_panel "$PANEL_PORT" || { fail "3x-ui panel did not come up on :$PANEL_PORT — run: journalctl -u x-ui --no-pager -n 50"; return 1; }
+  start_xui || return 1
   save_state
   # The panel may serve HTTPS only (pre-existing install with SSL):
   # the tunnel origin must match, or the panel URL through the tunnel
@@ -1876,9 +1940,10 @@ cmd_install() {
   # it to the tunnel form on every fetch. A failure here never aborts
   # the install: the direct links still work, and `clients` shows only
   # those until the service is up.
-  deploy_sub_service || warn "subscription rewrite service not started — direct links still work; re-run install to start it and get per-user subscription URLs"
+  deploy_sub_service || { fail "subscription rewrite service did not come up — direct links still work, but per-user subscriptions will not; retry it alone with: sudo filter3xui deploy-sub (or check: journalctl -u filter3xui-sub.service -n 30)"; return 1; }
 
   # --- 10. The deliverable.
+  verify_services || return 1
   print_summary
   if [ "$migrated_from_worker" = "1" ]; then
     echo " Note: the v0.3.0 Cloudflare Worker (${old_worker_name:-unnamed}) is no longer used —"
@@ -2003,8 +2068,25 @@ cmd_clients() {
     fi
   done <<< "$lines"
   if [ -z "${SUB_REWRITE_PORT:-}" ] || ! systemctl is-active --quiet filter3xui-sub.service 2>/dev/null; then
-    warn "the subscription rewrite service is not running — re-run install to start it and get per-user subscription URLs (direct links above still work)"
+    warn "the subscription rewrite service is not running — run: sudo filter3xui deploy-sub to start it and get per-user subscription URLs (direct links above still work)"
   fi
+  return 0
+}
+
+cmd_deploy_sub() {
+  # cmd_deploy_sub — deploy (or redeploy) just the subscription rewrite
+  # service, without re-running the whole install (v0.4.1). Use it when
+  # a previous install aborted before step 9, or the service is down:
+  # the full install is not needed to retry this one step. Needs the
+  # panel DB + inbound to already exist; the template is found next to
+  # install.sh on a tarball run, or the copy saved in the state dir on
+  # a previous install.
+  need_root || return 1
+  load_state
+  require_tunnel_host || return 1
+  [ -n "${SUB_HOST:-}" ] || { fail "no subscription hostname in state — run: sudo filter3xui install"; return 1; }
+  [ -f "$XUI_DB" ] || { fail "3x-ui DB not found at $XUI_DB — run: sudo filter3xui install"; return 1; }
+  deploy_sub_service || { fail "subscription rewrite service did not come up — check: journalctl -u filter3xui-sub.service -n 30"; return 1; }
   return 0
 }
 
@@ -2031,6 +2113,18 @@ cmd_status() {
     check "tunnel registered with Cloudflare" "$?"
   fi
   [ "$fail_count" -eq 0 ] && echo "All checks passed." || echo "$fail_count check(s) failed."
+  if [ "$fail_count" -ne 0 ]; then
+    echo
+    echo "What to do (a service was left stopped — v0.4.1):"
+    systemctl is-active --quiet x-ui.service 2>/dev/null || echo "  - x-ui is stopped: sudo systemctl start x-ui.service (then check: journalctl -u x-ui.service -n 30)"
+    if [ -n "${PANEL_PORT:-}" ]; then
+      curl -sk --max-time 5 -o /dev/null "$(panel_url "/")" 2>/dev/null || echo "  - the panel does not answer on :$PANEL_PORT: journalctl -u x-ui.service -n 30"
+    fi
+    if [ -n "${SUB_REWRITE_PORT:-}" ]; then
+      systemctl is-active --quiet filter3xui-sub.service 2>/dev/null || echo "  - the rewrite service is not running: sudo filter3xui deploy-sub"
+      [ "$(curl -s --max-time 5 "http://127.0.0.1:$SUB_REWRITE_PORT/health" 2>/dev/null)" = "ok" ] || echo "  - the rewrite service does not answer /health: journalctl -u filter3xui-sub.service -n 30"
+    fi
+  fi
   return 0
 }
 
@@ -2130,6 +2224,8 @@ Usage: filter3xui <command>
   clients        Working tunnel links + per-user subscription URLs, one
                  per client of the XHTTP inbound (the panel's own links
                  and subscription do not work behind a tunnel)
+  deploy-sub     Deploy (or redeploy) just the subscription rewrite
+                 service, without re-running the whole install
   backup         Back up the 3x-ui DB + state to the server
   restore        Restore a backup (lists on-server backups by number)
   update-3xui    Update 3x-ui (says "already latest" and stops when it is)
@@ -2149,15 +2245,16 @@ cmd_menu() {
     echo " 1) install       2) status        3) show"
     echo " 4) tunnel-setup  5) backup        6) restore"
     echo " 7) update-3xui  8) uninstall     9) version"
-    echo "10) clients      0) exit"
+    echo "10) clients      11) deploy-sub   0) exit"
     echo
     local sel
-    read -r -p "Select [0-10]: " sel || return 0
+    read -r -p "Select [0-11]: " sel || return 0
     case "$sel" in
       1) cmd_install ;; 2) cmd_status ;; 3) cmd_show ;;
       4) cmd_tunnel_setup ;; 5) cmd_backup ;; 6) cmd_restore ;;
       7) cmd_update_3xui ;; 8) cmd_uninstall ;; 9) cmd_version ;;
       10) cmd_clients ;;
+      11) cmd_deploy_sub ;;
       0|q|quit|exit) return 0 ;;
       *) echo "unknown selection: $sel" ;;
     esac
@@ -2173,6 +2270,7 @@ case "${1:-menu}" in
   status)       cmd_status ;;
   show)         cmd_show ;;
   clients)      cmd_clients ;;
+  deploy-sub)   cmd_deploy_sub ;;
   backup)       cmd_backup ;;
   restore)      cmd_restore ;;
   uninstall)    cmd_uninstall ;;

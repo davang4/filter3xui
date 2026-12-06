@@ -481,13 +481,14 @@ unset XUI_DB
 
 # 20. The filter3xui command is self-installed BEFORE the panel is waited
 # on (v0.2.2): a later abort still leaves `filter3xui status` usable.
+# (v0.4.1: the wait is inside start_xui, called in step 5.)
 SELF_LINE=$(grep -n 'cp "\$src" /usr/local/bin/filter3xui' install.sh | head -1 | cut -d: -f1)
 SELF_COUNT=$(grep -c 'cp "\$src" /usr/local/bin/filter3xui' install.sh)
-WAIT_LINE=$(grep -n 'wait_panel "\$PANEL_PORT"' install.sh | head -1 | cut -d: -f1)
+WAIT_LINE=$(grep -n 'start_xui || return 1' install.sh | head -1 | cut -d: -f1)
 if [ "$SELF_COUNT" = "1" ] && [ -n "$SELF_LINE" ] && [ -n "$WAIT_LINE" ] && [ "$SELF_LINE" -lt "$WAIT_LINE" ]; then
-  ok "filter3xui command is installed before wait_panel"
+  ok "filter3xui command is installed before the panel is waited on (start_xui)"
 else
-  bad "filter3xui command is installed before wait_panel (self=$SELF_LINE count=$SELF_COUNT wait=$WAIT_LINE)"
+  bad "filter3xui command is installed before the panel is waited on (start_xui) (self=$SELF_LINE count=$SELF_COUNT wait=$WAIT_LINE)"
 fi
 
 # 21. Port checks exempt x-ui's own ports (v0.2.3): a port held by the
@@ -1493,10 +1494,208 @@ kill $SUB_PID 2>/dev/null; wait $SUB_PID 2>/dev/null
 unset -f systemctl
 unset XUI_DB TUNNEL_HOST PANEL_HOST SUB_HOST TUNNEL_NAME XHTTP_PORT PANEL_PORT SUB_PORT SUB_REWRITE_PORT PANEL_SCHEME SUB_SCHEME INBOUND_ID XHTTP_MODE VLESS_ENC STATE SUB_UNIT
 rm -f /tmp/f3x-deploy-sub.db /tmp/f3x-sub-test.service
-# 30h. sub_rewrite_template_path finds the template next to install.sh
-# (the tarball path) and falls back to the saved copy in the state dir.
-TEMPLATE_FOUND=$(bash -c 'source /tmp/filter3xui-funcs.sh; sub_rewrite_template_path' "$PWD/install.sh" 2>/dev/null)
-[ "$TEMPLATE_FOUND" = "$PWD/sub_rewrite.py" ] && ok "sub_rewrite_template_path finds the template next to install.sh" || bad "sub_rewrite_template_path finds the template next to install.sh (got [$TEMPLATE_FOUND])"
+# 31. v0.4.1: the re-run that left x-ui stopped (proven live 2026-12-06).
+# 31a. start_xui starts a stopped x-ui and the panel answers.
+export PANEL_PORT=18093
+rm -f /tmp/f3x-31a-xui-active /tmp/f3x-31a-systemctl.log
+python3 -m http.server 18093 --bind 127.0.0.1 >/dev/null 2>&1 &
+PANEL_PID=$!
+wait_port 18093
+systemctl() {
+  case "$*" in
+    *is-active*--quiet*x-ui.service*) [ -f /tmp/f3x-31a-xui-active ] && return 0 || return 1 ;;
+    *enable*--now*x-ui.service*|*restart*x-ui.service*|*start*x-ui.service*) touch /tmp/f3x-31a-xui-active; echo "systemctl $*" >> /tmp/f3x-31a-systemctl.log; return 0 ;;
+    *) return 0 ;;
+  esac
+}
+journalctl() { return 0; }
+if start_xui >/tmp/f3x-31a.out 2>&1; then
+  ok "start_xui starts a stopped x-ui and the panel answers"
+else
+  bad "start_xui starts a stopped x-ui and the panel answers (got [$(cat /tmp/f3x-31a.out)])"
+fi
+[ -f /tmp/f3x-31a-xui-active ] && ok "x-ui is active after start_xui" || bad "x-ui is active after start_xui"
+grep -q 'systemctl enable --now x-ui.service' /tmp/f3x-31a-systemctl.log && ok "start_xui uses enable --now (not a silent 2>/dev/null start)" || bad "start_xui uses enable --now (not a silent 2>/dev/null start)"
+kill $PANEL_PID 2>/dev/null; wait $PANEL_PID 2>/dev/null
+unset -f systemctl journalctl
+unset PANEL_PORT
+rm -f /tmp/f3x-31a-xui-active /tmp/f3x-31a-systemctl.log
+# 31b. start_xui fails LOUDLY when the start fails: it prints the
+# journal tail and returns 1, never silently continuing.
+systemctl() { return 1; }
+journalctl() { printf 'Dec 06 06:28:30 linux x-ui[1227314]: FATAL test journal line\n'; }
+export PANEL_PORT=18093
+if start_xui >/tmp/f3x-31b.out 2>&1; then
+  bad "start_xui must fail when the service cannot start"
+else
+  if grep -q "could not start x-ui.service" /tmp/f3x-31b.out \
+    && grep -q "FATAL test journal line" /tmp/f3x-31b.out; then
+    ok "start_xui fails loudly with the journal tail when the start fails"
+  else
+    bad "start_xui fails loudly with the journal tail when the start fails (got [$(cat /tmp/f3x-31b.out)])"
+  fi
+fi
+unset -f systemctl journalctl
+unset PANEL_PORT
+# 31c. Re-run simulation: both services stopped after the v0.4.0 abort;
+# run the start + deploy logic and assert both are active and the
+# status checks pass.
+export XUI_DB=/tmp/f3x-rerun.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=18093 SUB_PORT=2097 SUB_REWRITE_PORT=18096 PANEL_SCHEME=http SUB_SCHEME=http
+rm -f "$XUI_DB"
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-rerun.db")
+db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+db.execute("INSERT INTO settings VALUES(?,?)", ("subPath", "AbCdEfGhIjKlMnOp"))
+db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT, settings TEXT, stream_settings TEXT)")
+settings = {"decryption": "none", "clients": [
+    {"id": "11111111-2222-3333-4444-555555555555", "email": "main", "enable": True, "subId": "AAAAAAAAAAAAAAAA"},
+    {"id": "22222222-3333-4444-5555-666666666666", "email": "alice", "enable": True, "subId": "BBBBBBBBBBBBBBBB"},
+]}
+stream = {"network": "xhttp", "security": "none",
+          "xhttpSettings": {"path": "11111111-2222-3333-4444-555555555555-vx", "host": "", "mode": "packet-up"}}
+db.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
+           (9, 13088, "vless", json.dumps(settings), json.dumps(stream)))
+db.commit()
+PYEOF
+D=/tmp/f3x-rerun; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+SUB_UNIT=/tmp/f3x-rerun-sub.service
+rm -f "$SUB_UNIT" /tmp/f3x-rerun-systemctl.log /tmp/f3x-rerun-xui-active /tmp/f3x-rerun-sub-active
+cp sub_rewrite.py "$D/sub-rewrite-template.py"
+export INBOUND_ID=9 XHTTP_MODE=packet-up VLESS_ENC=none
+python3 -m http.server 18093 --bind 127.0.0.1 >/dev/null 2>&1 &
+PANEL_PID=$!
+wait_port 18093
+systemctl() {
+  case "$*" in
+    *is-active*--quiet*x-ui.service*) [ -f /tmp/f3x-rerun-xui-active ] && return 0 || return 1 ;;
+    *is-active*--quiet*filter3xui-sub.service*) [ -f /tmp/f3x-rerun-sub-active ] && return 0 || return 1 ;;
+    *is-active*--quiet*filter3xui-tunnel.service*) return 0 ;;
+    *show*MainPID*filter3xui-tunnel*) printf '1234\n' ;;
+    *enable*--now*x-ui.service*|*restart*x-ui.service*|*start*x-ui.service*) touch /tmp/f3x-rerun-xui-active; echo "systemctl $*" >> /tmp/f3x-rerun-systemctl.log; return 0 ;;
+    *enable*filter3xui-sub.service*|*restart*filter3xui-sub.service*|*start*filter3xui-sub.service*) touch /tmp/f3x-rerun-sub-active; echo "systemctl $*" >> /tmp/f3x-rerun-systemctl.log; return 0 ;;
+    *daemon-reload*) return 0 ;;
+    *) echo "systemctl $*" >> /tmp/f3x-rerun-systemctl.log; return 0 ;;
+  esac
+}
+journalctl() { printf 'Dec 06 06:28:30 linux cloudflared[1234]: Registered tunnel connection\n'; }
+ss() { printf 'tcp LISTEN 0 4096 127.0.0.1:13088 0.0.0.0:* users:(("xray",pid=1,fd=1))\n'; }
+[ ! -f /tmp/f3x-rerun-xui-active ] && [ ! -f /tmp/f3x-rerun-sub-active ] && ok "re-run setup: both services start stopped" || bad "re-run setup: both services start stopped"
+if start_xui >/tmp/f3x-rerun-start.out 2>&1; then
+  ok "re-run: start_xui starts a stopped x-ui and the panel answers"
+else
+  bad "re-run: start_xui starts a stopped x-ui and the panel answers (got [$(cat /tmp/f3x-rerun-start.out)])"
+fi
+[ -f /tmp/f3x-rerun-xui-active ] && ok "re-run: x-ui is active after start_xui" || bad "re-run: x-ui is active after start_xui"
+F3X_TUNNEL_HOST=vpn.example.com F3X_XUI_DB="$XUI_DB" F3X_INBOUND_ID=9 F3X_XHTTP_PORT=13088 F3X_SUB_HOST=sub.vpn.example.com F3X_SUB_SCHEME=http python3 sub_rewrite.py 18096 >/dev/null 2>&1 &
+SUB_PID=$!
+wait_port 18096
+if deploy_sub_service >/tmp/f3x-rerun-deploy.out 2>&1; then
+  ok "re-run: deploy_sub_service deploys the rewrite service"
+else
+  bad "re-run: deploy_sub_service deploys the rewrite service (got [$(cat /tmp/f3x-rerun-deploy.out)])"
+fi
+[ -f /tmp/f3x-rerun-sub-active ] && ok "re-run: rewrite service is active after deploy" || bad "re-run: rewrite service is active after deploy"
+[ "$(curl -s --max-time 2 "http://127.0.0.1:18096/health" 2>/dev/null)" = "ok" ] && ok "re-run: rewrite /health answers ok after deploy" || bad "re-run: rewrite /health answers ok after deploy"
+if verify_services >/tmp/f3x-rerun-verify.out 2>&1; then
+  ok "re-run: the final gate (verify_services) passes"
+else
+  bad "re-run: the final gate (verify_services) passes (got [$(cat /tmp/f3x-rerun-verify.out)])"
+fi
+save_state
+if cmd_status >/tmp/f3x-rerun-status.out 2>&1; then
+  if grep -q "All checks passed" /tmp/f3x-rerun-status.out; then
+    ok "re-run: status checks pass after the start + deploy"
+  else
+    bad "re-run: status checks pass after the start + deploy (got [$(cat /tmp/f3x-rerun-status.out)])"
+  fi
+else
+  bad "re-run: status checks pass after the start + deploy (cmd_status failed)"
+fi
+kill $PANEL_PID $SUB_PID 2>/dev/null; wait $PANEL_PID $SUB_PID 2>/dev/null
+unset -f systemctl journalctl ss
+unset XUI_DB TUNNEL_HOST PANEL_HOST SUB_HOST TUNNEL_NAME XHTTP_PORT PANEL_PORT SUB_PORT SUB_REWRITE_PORT PANEL_SCHEME SUB_SCHEME INBOUND_ID XHTTP_MODE VLESS_ENC STATE SUB_UNIT
+rm -f /tmp/f3x-rerun.db /tmp/f3x-rerun-sub.service /tmp/f3x-rerun-systemctl.log /tmp/f3x-rerun-xui-active /tmp/f3x-rerun-sub-active
+# 31d. Template: saved on a fresh tarball install, found from the
+# installed command (v0.4.1).
+FAKE_TARBALL=/tmp/f3x-tarball; rm -rf "$FAKE_TARBALL"; mkdir -p "$FAKE_TARBALL"
+cp sub_rewrite.py "$FAKE_TARBALL/sub_rewrite.py"
+cp install.sh "$FAKE_TARBALL/install.sh"
+export XUI_DB=/tmp/f3x-tarball.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053 SUB_PORT=2097 SUB_REWRITE_PORT=18097 PANEL_SCHEME=http SUB_SCHEME=http
+rm -f "$XUI_DB"
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-tarball.db")
+db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+db.execute("INSERT INTO settings VALUES(?,?)", ("subPath", "AbCdEfGhIjKlMnOp"))
+db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT, settings TEXT, stream_settings TEXT)")
+settings = {"decryption": "none", "clients": [
+    {"id": "11111111-2222-3333-4444-555555555555", "email": "main", "enable": True, "subId": "AAAAAAAAAAAAAAAA"},
+]}
+stream = {"network": "xhttp", "security": "none",
+          "xhttpSettings": {"path": "11111111-2222-3333-4444-555555555555-vx", "host": "", "mode": "packet-up"}}
+db.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
+           (9, 13088, "vless", json.dumps(settings), json.dumps(stream)))
+db.commit()
+PYEOF
+D=/tmp/f3x-tarball-state; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+SUB_UNIT=/tmp/f3x-tarball-sub.service
+rm -f "$SUB_UNIT" /tmp/f3x-tarball-systemctl.log
+export INBOUND_ID=9 XHTTP_MODE=packet-up VLESS_ENC=none
+systemctl() { echo "systemctl $*" >> /tmp/f3x-tarball-systemctl.log; return 0; }
+export -f systemctl
+F3X_TUNNEL_HOST=vpn.example.com F3X_XUI_DB="$XUI_DB" F3X_INBOUND_ID=9 F3X_XHTTP_PORT=13088 F3X_SUB_HOST=sub.vpn.example.com F3X_SUB_SCHEME=http python3 sub_rewrite.py 18097 >/dev/null 2>&1 &
+SUB_PID=$!
+wait_port 18097
+if bash -c 'source /tmp/filter3xui-funcs.sh; D="$1"; STATE="$2"; SUB_UNIT="$3"; XUI_DB="$4"; deploy_sub_service' "$FAKE_TARBALL/install.sh" "$D" "$STATE" "$SUB_UNIT" "$XUI_DB" >/tmp/f3x-tarball-deploy.out 2>&1; then
+  ok "fresh tarball: deploy_sub_service runs from the tarball"
+else
+  bad "fresh tarball: deploy_sub_service runs from the tarball (got [$(cat /tmp/f3x-tarball-deploy.out)])"
+fi
+[ -f "$D/sub-rewrite-template.py" ] && ok "fresh tarball install saves sub-rewrite-template.py in the state dir" || bad "fresh tarball install saves sub-rewrite-template.py in the state dir"
+TEMPLATE_FOUND=$(bash -c 'source /tmp/filter3xui-funcs.sh; D="$1"; sub_rewrite_template_path' "/usr/local/bin/filter3xui" "$D" 2>/dev/null)
+[ "$TEMPLATE_FOUND" = "$D/sub-rewrite-template.py" ] && ok "re-run from /usr/local/bin/filter3xui finds the saved template" || bad "re-run from /usr/local/bin/filter3xui finds the saved template (got [$TEMPLATE_FOUND])"
+kill $SUB_PID 2>/dev/null; wait $SUB_PID 2>/dev/null
+unset -f systemctl
+unset XUI_DB TUNNEL_HOST PANEL_HOST SUB_HOST TUNNEL_NAME XHTTP_PORT PANEL_PORT SUB_PORT SUB_REWRITE_PORT PANEL_SCHEME SUB_SCHEME INBOUND_ID XHTTP_MODE VLESS_ENC STATE SUB_UNIT
+rm -f /tmp/f3x-tarball.db /tmp/f3x-tarball-sub.service /tmp/f3x-tarball-systemctl.log
+rm -rf "$FAKE_TARBALL" "$D"
+# 31e. The final gate and status report a stopped service loudly, with
+# what to do (v0.4.1).
+export PANEL_PORT=18093 SUB_REWRITE_PORT=18096 PANEL_SCHEME=http
+systemctl() { return 1; }
+journalctl() { return 0; }
+if verify_services >/tmp/f3x-31e-verify.out 2>&1; then
+  bad "verify_services must fail when x-ui is stopped"
+else
+  grep -q "final check: x-ui.service is not active" /tmp/f3x-31e-verify.out \
+    && grep -q "sudo systemctl start x-ui.service" /tmp/f3x-31e-verify.out \
+    && ok "verify_services fails loudly with the remedy when x-ui is stopped" \
+    || bad "verify_services fails loudly with the remedy when x-ui is stopped (got [$(cat /tmp/f3x-31e-verify.out)])"
+fi
+D=/tmp/f3x-31e; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+save_state
+if cmd_status >/tmp/f3x-31e-status.out 2>&1; then
+  if grep -q "FAIL 3x-ui panel service" /tmp/f3x-31e-status.out \
+    && grep -q "x-ui is stopped: sudo systemctl start x-ui.service" /tmp/f3x-31e-status.out \
+    && grep -q "sudo filter3xui deploy-sub" /tmp/f3x-31e-status.out; then
+    ok "status reports a stopped service with what to do"
+  else
+    bad "status reports a stopped service with what to do (got [$(cat /tmp/f3x-31e-status.out)])"
+  fi
+else
+  bad "status reports a stopped service with what to do (cmd_status failed)"
+fi
+unset -f systemctl journalctl
+unset PANEL_PORT SUB_REWRITE_PORT PANEL_SCHEME STATE
+rm -rf /tmp/f3x-31e
+# 31f. The deploy-sub command exists (dispatch, menu, help).
+grep -q 'deploy-sub)   cmd_deploy_sub' install.sh && ok "dispatch has a deploy-sub command" || bad "dispatch has a deploy-sub command"
+grep -q '11) cmd_deploy_sub' install.sh && ok "menu has deploy-sub (11)" || bad "menu has deploy-sub (11)"
+grep -q 'deploy-sub     Deploy (or redeploy) just the subscription rewrite' install.sh && ok "help lists deploy-sub" || bad "help lists deploy-sub"
 
 echo
 echo "$PASS passed, $FAIL failed"

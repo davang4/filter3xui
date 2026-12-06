@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.1 — 2026-12-06
+
+- FIX: a re-run left x-ui STOPPED and the rewrite service never deployed.
+  The v0.4.0 installer stopped x-ui in step 5 (credential reset /
+  sub-port setup) and its restart was silent (2>/dev/null): when the
+  start failed, wait_panel failed, the install returned 1, and step 9
+  (deploy_sub_service) was never reached — the unit file was never
+  written ("Unit filter3xui-sub.service not found") and there were no
+  journal entries. The panel and DB were fine (the user started x-ui
+  by hand and it worked). Now the post-stop start is loud and verified
+  (new `start_xui`: prints the systemctl output and the journal tail
+  on failure, proves the panel answers, returns 1 on failure), a
+  failed `set_db_sub_port` restarts x-ui before aborting (the only
+  abort point between the stop and the start), and a final gate
+  (`verify_services`) re-checks the panel + rewrite service before the
+  install reports success. A deploy failure is now a hard fail (was a
+  quiet warning), with the retry pointed at the new command.
+- NEW: `filter3xui deploy-sub` (menu 11) deploys (or redeploys) just
+  the subscription rewrite service, without re-running the whole
+  install — the retry for a failed deploy, or for an install that
+  aborted before step 9. `status` now prints what to do for each
+  stopped service (start x-ui, deploy-sub, journal to check).
+- Tests: a re-run simulation (stop both services, run the start +
+  deploy logic, assert both active and the status checks pass), a
+  loud-failure test for `start_xui`, and a template test (saved on a
+  fresh tarball install, found from /usr/local/bin/filter3xui).
+
 ## 0.4.0 — 2026-12-06
 
 - CHANGED: the subscription no longer uses a Cloudflare Worker. v0.3.0's
