@@ -1,18 +1,23 @@
 #!/bin/bash
 # filter3xui — 3x-ui panel + VLESS-XHTTP over a Cloudflare named tunnel.
 # One script, one run: it asks for a Cloudflare API token and the public
-# hostnames, creates the named tunnel + both DNS records by API, installs
+# hostnames, creates the named tunnel + DNS records by API, installs
 # MHSanaei 3x-ui, creates the VLESS-XHTTP inbound (plain, packet-up — the
-# phone-proven settings), starts cloudflared, and prints the panel URL
-# with username/password plus the client config link. Without an API token
-# it falls back to a dashboard tunnel run token, or to panel-only install
-# with `filter3xui tunnel-setup` later. Never touches ~/sui-vpn or sui-panel.
+# phone-proven settings), starts cloudflared, deploys a Cloudflare Worker
+# that serves each user a rewritten subscription (the panel's own
+# subscription has the same three faults as its direct links, so the
+# Worker fetches it through the tunnel and rewrites it to the tunnel
+# form), and prints the panel URL with username/password plus the client
+# config link and the main client's subscription URL. Without an API
+# token it falls back to a dashboard tunnel run token, or to panel-only
+# install with `filter3xui tunnel-setup` later. Never touches ~/sui-vpn
+# or sui-panel.
 # One-command install:
 #   curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz | tar xz
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.6"
+FILTER3XUI_VERSION="0.3.0"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -51,6 +56,12 @@ save_state() {
     printf 'PANEL_SCHEME=%s\n' "${PANEL_SCHEME:-http}"
     printf 'PANEL_HOST=%s\n' "${PANEL_HOST:-}"
     printf 'SUB_PORT=%s\n' "${SUB_PORT:-}"
+    printf 'SUB_HOST=%s\n' "${SUB_HOST:-}"
+    printf 'SUB_SCHEME=%s\n' "${SUB_SCHEME:-http}"
+    printf 'SUB_PATH=%s\n' "${SUB_PATH:-}"
+    printf 'WORKER_NAME=%s\n' "${WORKER_NAME:-}"
+    printf 'WORKER_SUBDOMAIN=%s\n' "${WORKER_SUBDOMAIN:-}"
+    printf 'WORKER_URL=%s\n' "${WORKER_URL:-}"
     printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
     printf 'XHTTP_MODE=%s\n' "${XHTTP_MODE:-stream-one}"
     printf 'TUNNEL_HOST=%s\n' "${TUNNEL_HOST:-}"
@@ -233,6 +244,35 @@ except Exception:
 PYEOF
 }
 
+db_sub_path() {
+  # db_sub_path — prints the subscription base path stored in the 3x-ui
+  # DB (settings.subPath), without slashes, or nothing. The panel's
+  # subscription is fetched at /<subPath>/<subId> on the sub server, so
+  # the subscription Worker needs this exact value to fetch it through
+  # the tunnel. Same value shapes as db_sub_port: a plain string or a
+  # JSON string.
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT value FROM settings WHERE key='subPath'").fetchone()
+    if row and row[0] is not None:
+        v = row[0]
+        try:
+            j = json.loads(v)
+            if isinstance(j, dict):
+                v = j.get("subPath", "")
+            elif isinstance(j, str):
+                v = j
+        except Exception:
+            pass
+        print(str(v).strip("/"))
+except Exception:
+    pass
+PYEOF
+}
+
 db_panel_port() {
   # Prints the panel port stored in the 3x-ui DB (webPort), or nothing.
   # Same value shapes as db_sub_port: plain digits or a JSON string/dict.
@@ -343,12 +383,14 @@ PYEOF
 db_xhttp_clients() {
   # db_xhttp_clients — prints one tab-separated line per ENABLED client
   # of the XHTTP inbound (by INBOUND_ID from state, else by XHTTP_PORT):
-  #   "<uuid><TAB><email><TAB><inbound-path><TAB><mode>"
+  #   "<uuid><TAB><email><TAB><inbound-path><TAB><mode><TAB><subId>"
   # The path and mode come from the INBOUND's stream_settings, because
   # every client of one inbound shares the same xhttp path (the inbound
-  # was created with the main client's UUID as its path). Only the
-  # settings/stream_settings columns are read. Returns 1 when the DB,
-  # the inbound, or its client list is missing.
+  # was created with the main client's UUID as its path). The subId is
+  # the per-client subscription secret: the subscription Worker serves
+  # /sub/<subId>, so `clients` needs it next to the direct link. Only
+  # the settings/stream_settings columns are read. Returns 1 when the
+  # DB, the inbound, or its client list is missing.
   [ -f "$XUI_DB" ] || return 1
   XUI_DB="$XUI_DB" FILTER3XUI_INBOUND_ID="${INBOUND_ID:-}" FILTER3XUI_PORT="${XHTTP_PORT:-}" python3 - <<'PYEOF' 2>/dev/null
 import json, os, sqlite3, sys
@@ -386,9 +428,10 @@ for c in clients:
         continue
     uuid = c.get("id", "") or ""
     email = c.get("email", "") or uuid
+    subid = c.get("subId", "") or ""
     if not uuid:
         continue
-    print("%s\t%s\t%s\t%s" % (uuid, email, path, mode))
+    print("%s\t%s\t%s\t%s\t%s" % (uuid, email, path, mode, subid))
     printed += 1
 raise SystemExit(0 if printed else 1)
 PYEOF
@@ -469,6 +512,156 @@ early_panel_scheme() {
     PANEL_SCHEME="$scheme"
     info "existing panel serves $PANEL_SCHEME — the tunnel ingress will use it"
   fi
+  return 0
+}
+
+early_sub_scheme() {
+  # early_sub_scheme — the same early detection as early_panel_scheme,
+  # for the subscription server: when a sub server is already running
+  # (a pre-existing install), detect its scheme NOW so the FIRST
+  # ingress PUT already carries the right sub scheme. A pre-existing
+  # install with a cert configured serves the sub server over HTTPS
+  # (proven live 2026-12-05: "Sub server running HTTPS on [::]:2097"),
+  # while a fresh install with XUI_SSL_MODE=none is plain HTTP. Sets
+  # SUB_SCHEME when the running sub server answers; the post-install
+  # re-PUT after wait_panel stays as a fallback. No-op when no sub
+  # server is running or the scheme is already known.
+  local scheme
+  if [ -n "${SUB_SCHEME:-}" ] || [ -z "${EXISTING_SUB_PORT:-}" ]; then return 0; fi
+  scheme=$(panel_scheme "$SUB_PORT" 2>/dev/null || echo "")
+  if [ -n "$scheme" ]; then
+    SUB_SCHEME="$scheme"
+    info "existing subscription server serves $SUB_SCHEME — the tunnel ingress will use it"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- subscription Worker
+worker_name() {
+  # worker_name — the Cloudflare Worker name for this install, derived
+  # from the tunnel name: <tunnel-name>-sub, lowercased, only
+  # [a-z0-9_-]. The Worker is idempotent by name: re-running the
+  # installer re-uploads the same script instead of creating a second
+  # Worker, so the subscription URL never changes.
+  printf '%s' "${TUNNEL_NAME:-filter3xui}-sub" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-'
+}
+
+worker_template_path() {
+  # worker_template_path — prints where worker.js (the subscription
+  # Worker template) lives: next to install.sh when running from the
+  # extracted tarball, else the copy saved in the state dir on a
+  # previous install. The installed /usr/local/bin/filter3xui has no
+  # worker.js next to it, so a re-run from the installed command needs
+  # the saved copy.
+  if [ -f "$(dirname "$0")/worker.js" ]; then
+    printf '%s/worker.js' "$(dirname "$0")"
+  elif [ -f "$D/worker-template.js" ]; then
+    printf '%s' "$D/worker-template.js"
+  else
+    return 1
+  fi
+}
+
+render_worker_script() {
+  # render_worker_script <template> <output> — fills the __F3X_*__
+  # placeholders in the Worker template with this install's values and
+  # writes the deployable script. The values are public hostnames and
+  # the inbound's xhttp path — never credentials. The sub path comes
+  # from the panel DB (db_sub_path); the xhttp path from the inbound
+  # (XHTTP_PATH, set by the caller from db_xhttp_clients).
+  local template="$1" output="$2"
+  [ -f "$template" ] || { fail "worker template not found: $template"; return 1; }
+  TUNNEL_HOST="$TUNNEL_HOST" XHTTP_PATH="$XHTTP_PATH" XHTTP_MODE="${XHTTP_MODE:-packet-up}" \
+    SUB_HOST="$SUB_HOST" SUB_PATH="$SUB_PATH" python3 - "$template" "$output" <<'PYEOF'
+import os, sys
+template, output = sys.argv[1], sys.argv[2]
+vals = {
+    "__F3X_TUNNEL_HOST__": os.environ.get("TUNNEL_HOST", ""),
+    "__F3X_XHTTP_PATH__": os.environ.get("XHTTP_PATH", ""),
+    "__F3X_XHTTP_MODE__": os.environ.get("XHTTP_MODE", "packet-up"),
+    "__F3X_SUB_HOST__": os.environ.get("SUB_HOST", ""),
+    "__F3X_SUB_PATH__": os.environ.get("SUB_PATH", ""),
+}
+src = open(template).read()
+missing = [k for k in vals if k not in src]
+if missing:
+    print("worker template is missing placeholders: %s" % ", ".join(missing), file=sys.stderr)
+    raise SystemExit(1)
+for k, v in vals.items():
+    src = src.replace(k, v)
+open(output, "w").write(src)
+PYEOF
+}
+
+sub_url_for() {
+  # sub_url_for <subId> — prints the per-user subscription URL for one
+  # client of the XHTTP inbound: the Worker address + /sub/<subId>.
+  # Prints nothing when the Worker is not deployed yet (no WORKER_URL
+  # in state): the caller then shows only the direct link.
+  local subid="$1"
+  [ -n "${WORKER_URL:-}" ] && [ -n "$subid" ] || return 1
+  printf '%s/sub/%s' "$WORKER_URL" "$subid"
+}
+
+deploy_subscription_worker() {
+  # deploy_subscription_worker — the subscription step of the install:
+  # reads the panel's sub path and the inbound's xhttp path from the
+  # panel DB, renders worker.js, and deploys it to Cloudflare Workers
+  # with the same API token (api mode only). On a re-run the same
+  # Worker name is re-uploaded, so the subscription URL never changes.
+  # Returns 0 when the Worker is deployed (or was already deployed and
+  # the URL is in state); returns 1 with a warning — never aborting
+  # the install — when the panel DB, the sub path, or the API is
+  # missing. In non-API mode (dashboard tunnel) the rendered script is
+  # still written to $D/worker.js with manual deploy instructions, so
+  # the user can paste it into the dashboard.
+  local template xhttp_path sub_path worker subdomain
+  template=$(worker_template_path) || { warn "subscription Worker template not found — subscriptions need a re-run from the install tarball"; return 1; }
+  # Keep the template for re-runs from the installed command.
+  if [ "$template" != "$D/worker-template.js" ]; then
+    cp "$template" "$D/worker-template.js" 2>/dev/null || warn "could not save the worker template in $D"
+  fi
+  sub_path=$(db_sub_path)
+  if [ -z "$sub_path" ]; then
+    warn "no subscription path in the panel DB — the subscription Worker cannot be deployed (is the panel up?)"
+    return 1
+  fi
+  SUB_PATH="$sub_path"
+  xhttp_path=$(db_xhttp_clients 2>/dev/null | head -1 | cut -f3)
+  if [ -z "$xhttp_path" ]; then
+    warn "no XHTTP inbound in the panel DB — the subscription Worker cannot be deployed (create the inbound first)"
+    return 1
+  fi
+  XHTTP_PATH="$xhttp_path"
+  save_state
+  render_worker_script "$template" "$D/worker.js" || return 1
+  if [ "$CF_MODE" != "api" ] || [ -z "${CF_API_TOKEN:-}" ] || [ -z "${CF_ACCOUNT_ID:-}" ]; then
+    warn "no Cloudflare API token — the subscription Worker was rendered to $D/worker.js but NOT deployed"
+    warn "deploy it by hand: Workers & Pages -> Create Worker -> paste $D/worker.js -> Deploy, then set WORKER_URL in $STATE to https://<name>.<subdomain>.workers.dev"
+    return 1
+  fi
+  worker=$(worker_name)
+  WORKER_NAME="$worker"
+  subdomain=$(cf_workers_subdomain "$CF_ACCOUNT_ID") || { warn "could not read the account's workers.dev subdomain — the Worker cannot be deployed"; return 1; }
+  if [ -z "$subdomain" ]; then
+    warn "this Cloudflare account has no workers.dev subdomain yet — register one in the dashboard (Workers & Pages -> Settings) and re-run the install"
+    return 1
+  fi
+  WORKER_SUBDOMAIN="$subdomain"
+  cf_deploy_worker "$CF_ACCOUNT_ID" "$worker" "$D/worker.js" || return 1
+  info "subscription Worker deployed: $worker"
+  cf_enable_worker_subdomain "$CF_ACCOUNT_ID" "$worker" || warn "could not enable the workers.dev route for $worker — the subscription URL may not answer yet"
+  WORKER_URL="https://${worker}.${subdomain}.workers.dev"
+  save_state
+  # Best-effort live check: the workers.dev route can take a moment to
+  # appear. A failure here only warns — the URL is still the right one
+  # to use once the route propagates.
+  local code
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$WORKER_URL/" 2>/dev/null || echo "000")
+  case "$code" in
+    200) info "subscription Worker answers at $WORKER_URL" ;;
+    *) warn "subscription Worker does not answer yet at $WORKER_URL (HTTP $code) — try the URL again in a minute; if it stays down, check the Worker in the dashboard" ;;
+  esac
   return 0
 }
 
@@ -968,27 +1161,41 @@ print("%s\t%s\t%s\t%s" % (best[1], best[0], best[2], best[3]))
 }
 
 build_tunnel_config_json() {
-  # build_tunnel_config_json <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme]
-  # Prints the full PUT body for the tunnel config: both hostnames plus the
-  # http_status:404 catch-all. The ingress PUT replaces the WHOLE config,
-  # so the list must always be complete. The panel scheme is http unless
-  # the panel serves HTTPS only (pre-existing install with SSL): then the
-  # panel rule uses https:// with noTLSVerify (the panel cert is
-  # self-signed, cloudflared must not verify it) — otherwise the panel
-  # URL through the tunnel 502s.
+  # build_tunnel_config_json <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme] [sub-host] [sub-port] [sub-scheme]
+  # Prints the full PUT body for the tunnel config: the hostnames plus
+  # the http_status:404 catch-all. The ingress PUT replaces the WHOLE
+  # config, so the list must always be complete. The panel scheme is
+  # http unless the panel serves HTTPS only (pre-existing install with
+  # SSL): then the panel rule uses https:// with noTLSVerify (the panel
+  # cert is self-signed, cloudflared must not verify it) — otherwise
+  # the panel URL through the tunnel 502s. The sub rule is the same
+  # shape for the subscription server: it is only included when a sub
+  # hostname is given, and it also needs https + noTLSVerify when the
+  # sub server serves HTTPS only (a pre-existing install whose sub
+  # server has a cert configured — proven live 2026-12-05: "Sub server
+  # running HTTPS on [::]:2097").
   python3 -c 'import json,sys
 xh, xp, ph, pp = sys.argv[1:5]
 ps = sys.argv[5] if len(sys.argv) > 5 else "http"
+sh = sys.argv[6] if len(sys.argv) > 6 else ""
+sp = sys.argv[7] if len(sys.argv) > 7 else ""
+ss = sys.argv[8] if len(sys.argv) > 8 else "http"
 panel = {"hostname": ph, "service": "%s://127.0.0.1:%s" % (ps, pp)}
 if ps == "https":
     panel["originRequest"] = {"noTLSVerify": True}
-cfg = {"config": {"ingress": [
+ingress = [
     {"hostname": xh, "service": "http://127.0.0.1:%s" % xp},
     panel,
-    {"service": "http_status:404"},
-], "warp-routing": {"enabled": False}}}
+]
+if sh:
+    sub = {"hostname": sh, "service": "%s://127.0.0.1:%s" % (ss, sp)}
+    if ss == "https":
+        sub["originRequest"] = {"noTLSVerify": True}
+    ingress.append(sub)
+ingress.append({"service": "http_status:404"})
+cfg = {"config": {"ingress": ingress, "warp-routing": {"enabled": False}}}
 print(json.dumps(cfg))
-' "$1" "$2" "$3" "$4" "${5:-http}"
+' "$1" "$2" "$3" "$4" "${5:-http}" "${6:-}" "${7:-}" "${8:-http}"
 }
 
 dns_record_json() {
@@ -1009,10 +1216,12 @@ cf_tunnel_exists() {
 }
 
 cf_set_ingress() {
-  # cf_set_ingress <account-id> <tunnel-id> <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme]
+  # cf_set_ingress <account-id> <tunnel-id> <xhttp-host> <xhttp-port> <panel-host> <panel-port> [panel-scheme] [sub-host] [sub-port] [sub-scheme]
+  # The sub arguments are optional: without a sub hostname the ingress
+  # carries only the xhttp + panel rules (the v0.2.x shape).
   local account="$1" tunnel="$2"
   cf_call PUT "/accounts/$account/cfd_tunnel/$tunnel/configurations" \
-    "$(build_tunnel_config_json "$3" "$4" "$5" "$6" "${7:-http}")" >/dev/null
+    "$(build_tunnel_config_json "$3" "$4" "$5" "$6" "${7:-http}" "${8:-}" "${9:-}" "${10:-http}")" >/dev/null
 }
 
 cf_tunnel_token() {
@@ -1025,6 +1234,81 @@ d = json.load(sys.stdin)
 r = d.get("result", "")
 print(r if isinstance(r, str) else r.get("token", ""))
 ' 2>/dev/null
+}
+
+# ---------------------------------------------------------------- Workers API
+# The subscription Worker is deployed with the same API token the
+# installer already collects (Workers Scripts Edit + Account Settings
+# Read — see the prefilled token link in cmd_install step 1). The
+# upload is a multipart module upload (metadata + worker.js), the same
+# shape the filtersui installer has used in production since 2024-11:
+# a plain `Content-Type: application/javascript` PUT only works for
+# service-worker-format scripts, while worker.js is an ES module
+# (export default { fetch }). The token is passed through a mode-600
+# curl config file, never on the command line.
+cf_workers_subdomain() {
+  # cf_workers_subdomain <account-id> — prints the account's
+  # workers.dev subdomain (e.g. the part of <name>.<subdomain>.
+  # workers.dev), or nothing when the account has none yet. A Worker
+  # without a subdomain has no fixed address, so the installer cannot
+  # print a subscription URL for it.
+  local account="$1" body
+  body=$(cf_call GET "/accounts/$account/workers/subdomain") || return 1
+  printf '%s' "$body" | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+r = d.get("result", {}) or {}
+print(r.get("subdomain", "") if isinstance(r, dict) else "")
+' 2>/dev/null
+}
+
+cf_deploy_worker() {
+  # cf_deploy_worker <account-id> <name> <script-file> — uploads (or
+  # re-uploads, on a re-run) the Worker script as an ES module. Prints
+  # nothing; returns 0 only when the API answers success:true. The
+  # script file is the rendered worker.js (placeholders already filled
+  # in by render_worker_script).
+  local account="$1" name="$2" file="$3" cfg meta resp ok
+  [ -f "$file" ] || { fail "worker script not found: $file"; return 1; }
+  cfg=$(mktemp) || return 1
+  chmod 600 "$cfg"
+  printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" > "$cfg"
+  meta=$(mktemp) || { rm -f "$cfg"; return 1; }
+  printf '{"main_module":"worker.js","compatibility_date":"2025-01-01"}' > "$meta"
+  resp=$(curl -sS --max-time 60 -K "$cfg" -X PUT \
+    -F "metadata=@$meta;type=application/json" \
+    -F "worker.js=@$file;type=application/javascript+module" \
+    "$CF_API_BASE/accounts/$account/workers/scripts/$name" 2>/dev/null) || { rm -f "$cfg" "$meta"; fail "Cloudflare Workers API request failed (network)"; return 1; }
+  rm -f "$cfg" "$meta"
+  [ -n "$resp" ] || { fail "Cloudflare Workers API returned an empty response"; return 1; }
+  ok=$(printf '%s' "$resp" | python3 -c 'import json,sys
+try:
+    print(1 if json.load(sys.stdin).get("success") else 0)
+except Exception:
+    print(0)
+' 2>/dev/null)
+  if [ "$ok" != "1" ]; then
+    local errs
+    errs=$(printf '%s' "$resp" | python3 -c 'import json,sys
+try:
+    d = json.load(sys.stdin)
+    print("; ".join(str(e.get("message", "")) for e in d.get("errors", []) if e.get("message")))
+except Exception:
+    pass
+' 2>/dev/null)
+    fail "Cloudflare Workers API error (PUT workers/scripts/$name): ${errs:-unknown error}"
+    return 1
+  fi
+  return 0
+}
+
+cf_enable_worker_subdomain() {
+  # cf_enable_worker_subdomain <account-id> <name> — enables the
+  # workers.dev route for the Worker (POST .../subdomain
+  # {"enabled":true}). Best effort: a Worker uploaded by API is
+  # usually reachable on workers.dev already, so a failure here only
+  # warns instead of aborting the install.
+  local account="$1" name="$2"
+  cf_call POST "/accounts/$account/workers/scripts/$name/subdomain" '{"enabled":true}' >/dev/null
 }
 
 cf_ensure_dns() {
@@ -1064,12 +1348,17 @@ save_tunnel_token() {
 
 cf_setup_all() {
   # Creates (or reuses, on a re-run) the tunnel, sets the full ingress,
-  # fetches the run token and creates both DNS records. Needs CF_API_TOKEN,
-  # TUNNEL_HOST, PANEL_HOST, TUNNEL_NAME, XHTTP_PORT, PANEL_PORT. Sets
+  # fetches the run token and creates the DNS records. Needs CF_API_TOKEN,
+  # TUNNEL_HOST, PANEL_HOST, TUNNEL_NAME, XHTTP_PORT, PANEL_PORT. When
+  # SUB_HOST is set (and SUB_PORT known), the ingress also carries the
+  # subscription rule and the sub DNS record is created: the subscription
+  # Worker fetches the panel's sub server through that hostname. Without
+  # a sub hostname the ingress keeps the v0.2.x two-rule shape. Sets
   # TUNNEL_ID. Returns 1 on any failure (the caller falls back to the
   # dashboard path instead of blocking the panel install).
   local zone_info zone_id zone_name account_id account_name
   local panel_zone_id panel_zone_name pinfo
+  local sub_zone_id sub_zone_name sinfo
   zone_info=$(cf_find_zone "$TUNNEL_HOST") || { fail "no zone on this Cloudflare account matches $TUNNEL_HOST — the domain must be on the account the API token belongs to"; return 1; }
   IFS=$'\t' read -r zone_id zone_name account_id account_name <<< "$zone_info"
   CF_ACCOUNT_ID="$account_id"
@@ -1081,14 +1370,27 @@ cf_setup_all() {
       IFS=$'\t' read -r panel_zone_id panel_zone_name _ _ <<< "$pinfo"
       ;;
   esac
+  if [ -n "${SUB_HOST:-}" ]; then
+    case "$SUB_HOST" in
+      "$zone_name"|*".$zone_name") sub_zone_id="$zone_id"; sub_zone_name="$zone_name" ;;
+      *)
+        sinfo=$(cf_find_zone "$SUB_HOST") || { fail "no zone on this Cloudflare account matches $SUB_HOST"; return 1; }
+        IFS=$'\t' read -r sub_zone_id sub_zone_name _ _ <<< "$sinfo"
+        ;;
+    esac
+  fi
   if [ -n "${TUNNEL_ID:-}" ] && cf_tunnel_exists "$account_id" "$TUNNEL_ID"; then
     info "reusing existing tunnel $TUNNEL_NAME ($TUNNEL_ID)"
   else
     TUNNEL_ID=$(cf_create_tunnel "$account_id" "$TUNNEL_NAME") || { fail "could not create tunnel $TUNNEL_NAME (does a tunnel with this name already exist? pick another name with TUNNEL_NAME)"; return 1; }
     info "tunnel created: $TUNNEL_NAME ($TUNNEL_ID)"
   fi
-  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" || return 1
-  info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
+  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}" || return 1
+  if [ -n "${SUB_HOST:-}" ]; then
+    info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT, $SUB_HOST -> ${SUB_SCHEME:-http}://127.0.0.1:${SUB_PORT:-?}"
+  else
+    info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
+  fi
   local run_token
   run_token=$(cf_tunnel_token "$account_id" "$TUNNEL_ID") || return 1
   [ -n "$run_token" ] || { fail "Cloudflare returned an empty tunnel run token"; return 1; }
@@ -1096,6 +1398,9 @@ cf_setup_all() {
   unset run_token
   cf_ensure_dns "$zone_id" "$TUNNEL_HOST" "$TUNNEL_ID" || return 1
   cf_ensure_dns "$panel_zone_id" "$PANEL_HOST" "$TUNNEL_ID" || return 1
+  if [ -n "${SUB_HOST:-}" ]; then
+    cf_ensure_dns "$sub_zone_id" "$SUB_HOST" "$TUNNEL_ID" || return 1
+  fi
   return 0
 }
 
@@ -1158,8 +1463,17 @@ print_summary() {
   else
     echo " Config:   (not ready — run install first)"
   fi
+  local sub_url=""
+  if [ -n "${CLIENT_SUBID:-}" ]; then
+    sub_url=$(sub_url_for "${CLIENT_SUBID}" 2>/dev/null || echo "")
+  fi
+  if [ -n "$sub_url" ]; then
+    echo " Subscription (main):"
+    echo " $sub_url"
+  fi
   echo " Clients:  the panel's own links do NOT work behind a tunnel;"
   echo "           run 'sudo filter3xui clients' for one working link per user"
+  echo "           and that user's subscription URL (v2rayNG / Hiddify)"
   if [ -n "${PANEL_HOST:-}" ] && ! tunnel_is_up; then
     echo " Tunnel:   not connected — run: sudo filter3xui tunnel-setup"
   fi
@@ -1275,6 +1589,38 @@ warn_panel_host_depth() {
   return 0
 }
 
+sibling_host() {
+  # sibling_host <tunnel-host> <word> — prints the sibling hostname
+  # <first-label><word>.<parent>, e.g. sibling_host x3.example.com sub
+  # -> x3sub.example.com. A sibling is one label below the zone, so
+  # the free Universal SSL wildcard covers it — unlike a hostname
+  # nested UNDER the tunnel hostname (see warn_panel_host_depth).
+  local host="$1" word="$2" first rest
+  first="${host%%.*}"; rest="${host#*.}"
+  printf '%s%s.%s' "$first" "$word" "$rest"
+}
+
+warn_sub_host_depth() {
+  # warn_sub_host_depth — the same Universal SSL depth trap as
+  # warn_panel_host_depth, for the subscription hostname: a sub
+  # hostname nested under the tunnel hostname (e.g. sub.x3.example.com
+  # under x3.example.com) has NO valid edge certificate on the free
+  # plan, so the Worker cannot fetch the sub server through the tunnel
+  # and every subscription breaks. Warns and suggests the sibling
+  # name (<first-label>sub.<parent>); a warning, not a refusal, because
+  # a paid Advanced Certificate covers deeper names.
+  local host="$1" tunnel="$2" suggest
+  case "$host" in
+    *."$tunnel")
+      suggest=$(sibling_host "$tunnel" "sub")
+      warn "subscription hostname $host is a subdomain of the tunnel hostname $tunnel"
+      warn "Cloudflare's free Universal SSL wildcard (*.zone) covers only ONE label below the zone — it does NOT cover $host, so the edge has no valid certificate for it (ERR_SSL_VERSION_OR_CIPHER_MISMATCH) and the subscription Worker cannot reach the sub server: every subscription will fail."
+      warn "Use a second-level hostname instead, e.g. $suggest (same parent domain, one label below the zone)."
+      ;;
+  esac
+  return 0
+}
+
 cmd_install() {
   need_root || return 1
   load_state
@@ -1290,13 +1636,20 @@ cmd_install() {
   if [ -z "${CF_API_TOKEN:-}" ]; then
     echo "Cloudflare API token — the installer uses it once to create the"
     echo "named tunnel and both DNS records for you, then forgets it."
-    echo "Open this link - it prefills the three permissions, just press"
+    echo "Open this link - it prefills the permissions, just press"
     echo "Create Token, then copy the token back here:"
-    echo "  https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui"
+    echo "  https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui"
     echo "Permissions the link prefills (all zones, all accounts):"
     echo "     Zone | Zone Settings | Read"
     echo "     Zone | DNS           | Edit"
     echo "     Account | Cloudflare Tunnel | Edit"
+    echo "     Account | Workers Scripts   | Edit"
+    echo "     Account | Account Settings  | Read"
+    echo "The Workers permissions deploy the per-user subscription Worker;"
+    echo "without them the installer still works, but there are no"
+    echo "subscription URLs — only direct links (see 'clients'). A token"
+    echo "made with the older link (no Workers permissions) cannot deploy"
+    echo "the Worker: create a new one from the link above."
     echo "Leave it empty if you do not have one: the tunnel can be created"
     echo "in the dashboard instead (the installer will ask for its run token)."
     ask_hidden CF_API_TOKEN "Cloudflare API token (hidden, empty to skip): "
@@ -1321,7 +1674,20 @@ cmd_install() {
     ask_with_default PANEL_HOST "Panel hostname" "panel.$TUNNEL_HOST"
   done
   warn_panel_host_depth "$PANEL_HOST" "$TUNNEL_HOST"
-  info "hostname: $TUNNEL_HOST — panel: $PANEL_HOST — tunnel: $TUNNEL_NAME"
+  # The subscription hostname: the subscription Worker fetches the
+  # panel's sub server through this tunnel hostname (a separate rule,
+  # because the sub server is a separate server on its own port — the
+  # panel web server does NOT serve the sub endpoint). It must be a
+  # second-level hostname like the panel one (see warn_sub_host_depth);
+  # the default is the sibling <first-label>sub.<parent>.
+  ask_with_default SUB_HOST "Subscription hostname" "$(sibling_host "$TUNNEL_HOST" "sub")"
+  while ! valid_hostname "$SUB_HOST"; do
+    warn "not a valid hostname: $SUB_HOST"
+    SUB_HOST=""
+    ask_with_default SUB_HOST "Subscription hostname" "$(sibling_host "$TUNNEL_HOST" "sub")"
+  done
+  warn_sub_host_depth "$SUB_HOST" "$TUNNEL_HOST"
+  info "hostname: $TUNNEL_HOST — panel: $PANEL_HOST — subscription: $SUB_HOST — tunnel: $TUNNEL_NAME"
 
   # --- 3. Ports: 3x-ui panel 2053, XHTTP first free 13088+. The
   # subscription port must ALSO be free: x-ui exits entirely when its sub
@@ -1376,6 +1742,7 @@ cmd_install() {
   # the only place the scheme was applied, and it failed because the
   # API token had already been unset). The re-PUT stays as a fallback.
   early_panel_scheme
+  early_sub_scheme
 
   # --- 4. Cloudflare: create the tunnel + ingress + DNS by API, or fall
   # back to the dashboard run token, or to panel-only. The panel install
@@ -1383,10 +1750,11 @@ cmd_install() {
   # NOTE: the API token is NOT unset here. It lives only in this shell
   # variable — never stored, printed or logged — and the install still
   # needs it later: the ingress re-PUTs after the upstream install (the
-  # panel port correction and the scheme correction) call the API too.
-  # Unsetting it here broke the scheme re-PUT with "Missing X-Auth-Key,
-  # X-Auth-Email or Authorization headers" (proven 2026-12-05). It is
-  # unset at the very end of cmd_install, once the install is done.
+  # panel port correction and the scheme corrections) and the
+  # subscription Worker deploy call the API too. Unsetting it here broke
+  # the scheme re-PUT with "Missing X-Auth-Key, X-Auth-Email or
+  # Authorization headers" (proven 2026-12-05). It is unset at the very
+  # end of cmd_install, once the install is done.
   if [ "$CF_MODE" = "api" ]; then
     if cf_validate_token && cf_setup_all; then
       info "Cloudflare tunnel + DNS ready"
@@ -1405,6 +1773,8 @@ cmd_install() {
     echo "    $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
     echo "    $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
     [ "${PANEL_SCHEME:-http}" = "https" ] && echo "  (the panel serves HTTPS only: use https and enable No TLS Verify)"
+    echo "    $SUB_HOST -> ${SUB_SCHEME:-http}://127.0.0.1:$SUB_PORT"
+    [ "${SUB_SCHEME:-http}" = "https" ] && echo "  (the subscription server serves HTTPS only: use https and enable No TLS Verify)"
     echo "  (DNS is created automatically with the public hostname.)"
     local run_token
     ask_hidden run_token "Tunnel run token from the dashboard (hidden, empty to skip the tunnel for now): "
@@ -1456,7 +1826,7 @@ cmd_install() {
     info "panel is on :$PANEL_PORT (existing install kept its port), using that instead of the requested :$requested_panel_port"
     save_state
     if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}"; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}"; then
         info "tunnel ingress updated: $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
       else
         warn "could not update the tunnel ingress for the panel port — fix it in the dashboard (Zero Trust -> Networks -> Tunnels -> $TUNNEL_NAME)"
@@ -1473,13 +1843,35 @@ cmd_install() {
   # 502s. Re-PUT the ingress with the detected scheme when it is https.
   if [ "${PANEL_SCHEME:-http}" = "https" ]; then
     if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "https"; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "https" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}"; then
         info "tunnel ingress updated: $PANEL_HOST -> https://127.0.0.1:$PANEL_PORT (panel serves HTTPS only)"
       else
         warn "could not update the tunnel ingress for the panel scheme — set the panel public hostname to https://127.0.0.1:$PANEL_PORT with No TLS Verify in the dashboard"
       fi
     elif [ "$CF_MODE" = "manual" ]; then
       warn "panel serves HTTPS only — set the panel public hostname to https://127.0.0.1:$PANEL_PORT with No TLS Verify in the dashboard"
+    fi
+  fi
+  # The same scheme check for the subscription server: it restarts with
+  # the panel, and a pre-existing install with a cert serves it over
+  # HTTPS. Re-detect now (the early detection ran before the reinstall)
+  # and re-PUT the full ingress when the scheme changed — every re-PUT
+  # carries ALL rules, or the sub rule would be wiped by the PUT.
+  if [ -n "${SUB_HOST:-}" ]; then
+    local detected_sub_scheme
+    detected_sub_scheme=$(panel_scheme "$SUB_PORT" 2>/dev/null || echo "")
+    if [ -n "$detected_sub_scheme" ] && [ "$detected_sub_scheme" != "${SUB_SCHEME:-http}" ]; then
+      SUB_SCHEME="$detected_sub_scheme"
+      save_state
+      if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
+        if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "$SUB_HOST" "$SUB_PORT" "$SUB_SCHEME"; then
+          info "tunnel ingress updated: $SUB_HOST -> $SUB_SCHEME://127.0.0.1:$SUB_PORT (subscription server serves $SUB_SCHEME)"
+        else
+          warn "could not update the tunnel ingress for the subscription scheme — set the subscription public hostname to $SUB_SCHEME://127.0.0.1:$SUB_PORT with No TLS Verify in the dashboard"
+        fi
+      elif [ "$CF_MODE" = "manual" ]; then
+        warn "subscription server serves $SUB_SCHEME — set the subscription public hostname to $SUB_SCHEME://127.0.0.1:$SUB_PORT with No TLS Verify in the dashboard"
+      fi
     fi
   fi
 
@@ -1536,10 +1928,19 @@ cmd_install() {
     echo "    sudo filter3xui tunnel-setup"
   fi
 
-  # --- 9. The deliverable.
+  # --- 9. The per-user subscription Worker: the panel's own
+  # subscription has the same three faults as its direct links, so the
+  # Worker fetches it through the tunnel and rewrites it to the tunnel
+  # form on every fetch (the filtersui pattern). A failure here never
+  # aborts the install: the direct links still work, and `clients`
+  # shows only those until the Worker is deployed.
+  deploy_subscription_worker || warn "subscription Worker not deployed — direct links still work; re-run install with a Cloudflare API token to get per-user subscription URLs"
+
+  # --- 10. The deliverable.
   print_summary
   # The API token is only forgotten now that the install is fully done
-  # (see step 4): the ingress re-PUTs above still needed it.
+  # (see step 4): the ingress re-PUTs and the Worker deploy above still
+  # needed it.
   unset CF_API_TOKEN
 }
 
@@ -1600,6 +2001,8 @@ cmd_show() {
   print_summary
   echo
   echo "Sub port: ${SUB_PORT:-?}  (the installer picks a free one; s-ui already holds 2096 on a shared server)"
+  echo "Sub host: ${SUB_HOST:-?}  (the subscription Worker fetches the panel sub server through this tunnel hostname)"
+  echo "Worker:   ${WORKER_URL:-not deployed — re-run install with a Cloudflare API token}"
   echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?}, mode ${XHTTP_MODE:-?})"
   echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
@@ -1607,8 +2010,9 @@ cmd_show() {
 }
 
 cmd_clients() {
-  # cmd_clients — print the WORKING tunnel link for every client of the
-  # XHTTP inbound. The panel's own links do NOT work behind a tunnel
+  # cmd_clients — print the WORKING tunnel link AND the per-user
+  # subscription URL for every client of the XHTTP inbound. The panel's
+  # own links (and its own subscription) do NOT work behind a tunnel
   # (proven live 2026-12-06): the panel builds links for a direct
   # connection — its access hostname + the inbound's raw port + the
   # inbound's stream security (none, because TLS ends at the Cloudflare
@@ -1619,7 +2023,12 @@ cmd_clients() {
   # Share address strategy = Custom, or the subDomain setting, only
   # changes the HOST — the port stays 13088 and security stays empty.
   # So after creating a user in the panel UI, run this to get that
-  # user's working link; paste it into v2rayNG or Hiddify.
+  # user's working link and subscription URL; paste either into v2rayNG
+  # or Hiddify. The subscription URL goes through the subscription
+  # Worker (worker.js), which rewrites the panel's subscription to the
+  # tunnel form on every fetch — the same pattern as filtersui's sui-sub
+  # Worker. When the Worker is not deployed yet, only the direct link
+  # is shown (re-run install with a Cloudflare API token to deploy it).
   load_state
   print_banner
   if [ -z "${TUNNEL_HOST:-}" ]; then
@@ -1631,17 +2040,25 @@ cmd_clients() {
     warn "no clients in the XHTTP inbound (inbound ${INBOUND_ID:-?} on :${XHTTP_PORT:-?}) — create a user in the panel first, then run this again"
     return 1
   }
-  echo "Working tunnel links — one per client of the XHTTP inbound."
-  echo "The panel's own links do NOT work behind a tunnel (wrong host,"
+  echo "Working tunnel links + per-user subscriptions — one per client of the XHTTP inbound."
+  echo "The panel's own links and subscription do NOT work behind a tunnel (wrong host,"
   echo "raw port 13088, no TLS). Use these instead."
   echo
-  local uuid email path mode
-  while IFS=$'\t' read -r uuid email path mode; do
+  local uuid email path mode subid sub_url
+  while IFS=$'\t' read -r uuid email path mode subid; do
     [ -n "$uuid" ] || continue
     echo "$email:"
     XHTTP_PATH="$path" XHTTP_MODE="${mode:-${XHTTP_MODE:-packet-up}}" client_link_for "$uuid" "$email"
     echo
+    sub_url=$(sub_url_for "$subid" 2>/dev/null || echo "")
+    if [ -n "$sub_url" ]; then
+      echo "  Subscription: $sub_url"
+      echo
+    fi
   done <<< "$lines"
+  if [ -z "${WORKER_URL:-}" ]; then
+    warn "the subscription Worker is not deployed — re-run install with a Cloudflare API token to get per-user subscription URLs"
+  fi
   return 0
 }
 
@@ -1758,8 +2175,9 @@ Usage: filter3xui <command>
   tunnel-setup   Save a dashboard tunnel run token and start the tunnel
   status         Health checks: panel, XHTTP inbound, tunnel
   show           Panel URL + login, ports, tunnel hostname, client link
-  clients        Working tunnel links, one per client of the XHTTP inbound
-                 (the panel's own links do not work behind a tunnel)
+  clients        Working tunnel links + per-user subscription URLs, one
+                 per client of the XHTTP inbound (the panel's own links
+                 and subscription do not work behind a tunnel)
   backup         Back up the 3x-ui DB + state to the server
   restore        Restore a backup (lists on-server backups by number)
   update-3xui    Update 3x-ui (says "already latest" and stops when it is)

@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.3.0 — 2026-12-06
+
+- NEW: per-user subscriptions, the filtersui pattern. The panel's own
+  subscription has the SAME three faults as its direct links (same
+  generator: subService.go genVlessLink — host from the request,
+  port = inbound.Port, security from streamSettings), so the
+  installer now deploys a Cloudflare Worker (worker.js) that fetches
+  the panel's subscription through the tunnel and rewrites every XHTTP
+  vless:// link to the tunnel form on every fetch: tunnel hostname,
+  :443, security=tls with sni/host/fp, the inbound's shared xhttp
+  path, encryption=none, no `extra` blob. Non-XHTTP links pass through
+  unchanged. Research (3x-ui v3.12 source + docs.sanaei.dev): the
+  subscription server is a SEPARATE server from the panel (subPort,
+  default 2096), the fetch path is /<subPath>/<subId>, the body is
+  base64 when subEncrypt is on (the default), and the panel web server
+  does NOT serve the sub endpoint — so the installer adds a third
+  tunnel hostname (the subscription hostname, default
+  <first-label>sub.<parent>) pointing at the sub server, with its own
+  DNS record. The sub hostname must be second-level (same Universal
+  SSL depth trap as the panel rename); the installer warns on a
+  third-level one.
+- NEW: `filter3xui clients` now prints each client's subscription URL
+  (https://<worker>.workers.dev/sub/<subId>) next to the direct link,
+  and the install summary + `show` print the main client's. Add the
+  sub URL in v2rayNG / Hiddify (Add subscription) — the app refreshes
+  it and always gets the corrected config. The Worker holds NO panel
+  credentials: it reaches the sub server through its public tunnel
+  hostname, and the per-user subId in the URL is the secret.
+- NEW: sing-box JSON for sing-box / SFA user-agents (same UA detection
+  as filtersui), with the Iran bypass (inline .ir domains + geoip-ir
+  served by the Worker itself). CAVEAT, search-verified: upstream
+  sing-box has NO xhttp transport — it is Xray-only — so stock SFA
+  cannot use an XHTTP config in any format; the JSON is for sing-box
+  builds with XHTTP support (forks). v2rayNG / Hiddify (Xray) are the
+  clients that work, and they use the base64 form.
+- The prefilled API-token link now also prefills Workers Scripts Edit
+  + Account Settings Read (the Worker deploy needs them). A token made
+  with the older link cannot deploy the Worker: create a new one from
+  the updated link. Without an API token the installer still works —
+  it renders worker.js into ~/filter3xui/worker.js with manual deploy
+  instructions instead of deploying it.
+- The Workers deploy is idempotent by name (<tunnel-name>-sub):
+  re-running the installer re-uploads the same script, so the
+  subscription URL never changes. The existing inbound, tunnel and DNS
+  are reused on re-runs, never recreated.
+- Tests: 151 → 181 (db_sub_path, sibling_host, sub-host depth
+  warning, ingress JSON with the sub rule incl. https + noTLSVerify,
+  cf_setup_all with a sub hostname, Worker API against the stub,
+  render_worker_script, deploy_subscription_worker end to end, clients
+  prints a sub URL per user with the right subId, prefilled link
+  permissions, and 36 node checks for the Worker rewrite + fetch
+  handler). The section-16 personal-values check now matches a
+  CONCRETE label before .workers.dev only, so the legitimate Worker
+  URL forms (variables, placeholders, the bare platform string) pass
+  while a real leaked subdomain still fails.
+
 ## 0.2.6 — 2026-12-06
 
 - FIX: links copied from the 3x-ui panel UI do NOT work behind a Cloudflare
