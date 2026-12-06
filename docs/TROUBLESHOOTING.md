@@ -175,6 +175,22 @@ It prints one working tunnel link per client of the XHTTP inbound
 shared xhttp path). A client created in the panel UI appears on the
 next run.
 
+## The panel's own subscription does not work behind a tunnel — use the Worker sub
+
+Same cause as the panel's links: the panel's subscription is generated
+by the same code, so its configs carry the same three problems (panel
+hostname, raw inbound port 13088, empty security). No panel setting
+fixes it. Use the Worker's subscription instead: `sudo filter3xui
+clients` prints each client's sub URL
+(`https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>`).
+Add that URL as a subscription in v2rayNG/Hiddify. The Worker fetches
+the panel's subscription through the tunnel and rewrites every link to
+the tunnel form (tunnel hostname :443, `security=tls`, sni/host/fp,
+the inbound's shared xhttp path). If the Worker was not deployed, the
+installer's token lacked the Workers Scripts permission — create a new
+token from the prefilled link in the README (it has five permissions)
+and re-run the install.
+
 ## The panel URL fails with ERR_SSL_VERSION_OR_CIPHER_MISMATCH
 
 The panel hostname is a THIRD-level subdomain (e.g.

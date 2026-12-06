@@ -36,12 +36,14 @@ cd filter3xui-main && sudo bash install.sh install
 
 ۱. **توکن API کلادفلر** (پرامپت مخفی). فقط یک بار برای ساخت تانل و DNS
    استفاده می‌شود و هیچ‌جا ذخیره، چاپ یا لاگ نمی‌شود. این لینک را باز
-   کن — سه دسترسی از قبل پر شده، فقط Create Token را بزن:
+   کن — پنج دسترسی از قبل پر شده، فقط Create Token را بزن:
    https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
    با این دسترسی‌ها:
    - Zone | Zone Settings | Read
    - Zone | DNS | Edit
    - Account | Cloudflare Tunnel | Edit
+   - Account | Workers Scripts | Edit
+   - Account | Account Settings | Read
    - Zone Resources: Include — All zones (یا زون دامنه خودت).
 
    نصب‌کننده توکن را همان‌جا با لیست زون‌ها چک می‌کند و نام اکانت
@@ -112,6 +114,8 @@ cd filter3xui-main && sudo bash install.sh install
 --------------------------------------------------
  Config:
  vless://<uuid>@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=<uuid>-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main
+ Subscription:
+ https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>
 ==================================================
 ```
 
@@ -151,6 +155,12 @@ vless://UUID@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=UUID-vx&se
 کلاینت: **v2rayNG یا Hiddify**. توجه: XHTTP در SFA (سینگ‌باکس) کار
 نمی‌کند، پس با SFA تست نکن. سابسکریپشن 3x-ui هم JSON مخصوص اکس‌ری
 می‌دهد، نه سینگ‌باکس.
+
+همچنین `clients` برای هر کلاینت، آدرس سابسکریپشن او را هم چاپ می‌کند
+(`https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>`).
+آن آدرس را در v2rayNG یا Hiddify به‌عنوان سابسکریپشن اضافه کن؛ ورکر
+کلادفلر ساب پنل را می‌گیرد و به کانفیگ سالم تانلی تبدیل می‌کند.
+از سابسکریپشن خود پنل استفاده نکن — همان سه ایراد لینک‌هایش را دارد.
 
 ## سه نکته مهم درباره XHTTP
 

@@ -36,12 +36,14 @@ order:
 
 1. **Cloudflare API token** (hidden prompt). It is used once to create
    the tunnel + DNS and is never stored, printed or logged. Open this
-   link — it prefills the three permissions, just press Create Token:
+   link — it prefills the five permissions, just press Create Token:
    https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
    with these permissions:
    - Zone | Zone Settings | Read
    - Zone | DNS | Edit
    - Account | Cloudflare Tunnel | Edit
+   - Account | Workers Scripts | Edit
+   - Account | Account Settings | Read
    - Zone Resources: Include — All zones (or the zone of your domain).
 
    The installer validates the token live (zones list) and shows the
@@ -84,7 +86,11 @@ without `CF_API_TOKEN` installs panel-only (see below).
   with No TLS Verify when the panel serves HTTPS only, e.g. a
   pre-existing install with SSL — the scheme is detected from the
   running panel before the first PUT),
+  `<sub-host>` → `http://127.0.0.1:<sub-port>` (the 3x-ui
+  subscription server, for the Worker's sub rewrite),
   plus an `http_status:404` catch-all.
+- Deploys the subscription Worker (`<tunnel-name>-sub`) that rewrites
+  the panel's subscription into correct tunnel configs (see Clients).
 - Fetches the tunnel run token from the API and writes it to
   `~/filter3xui/tunnel-token.env` (mode 600) without ever printing it.
 - Creates (or updates) both proxied DNS CNAMEs pointing at
@@ -114,6 +120,8 @@ without `CF_API_TOKEN` installs panel-only (see below).
 --------------------------------------------------
  Config:
  vless://<uuid>@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=<uuid>-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main
+ Subscription:
+ https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>
 ==================================================
 ```
 
@@ -143,7 +151,13 @@ sudo filter3xui clients
 ```
 
 It prints one working tunnel link per client (tunnel hostname :443,
-`security=tls`, sni/host/fp, the inbound's shared xhttp path). A client
+`security=tls`, sni/host/fp, the inbound's shared xhttp path), and each
+client's subscription URL
+(`https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>`).
+Add the subscription URL in v2rayNG/Hiddify and the app fetches the
+correct config — the Cloudflare Worker rewrites the panel's
+subscription, which by itself has the same three problems as the
+panel's links. Do NOT use the panel's own subscription URL. A client
 added in the panel appears on the next run. Client apps: **v2rayNG or
 Hiddify**. XHTTP does NOT work in SFA/sing-box. The 3x-ui subscription
 serves Xray JSON, not sing-box JSON.
@@ -187,7 +201,8 @@ sudo filter3xui install       the full journey (token + hostnames + tunnel + pan
 sudo filter3xui tunnel-setup  save a dashboard tunnel run token and start the tunnel
 sudo filter3xui status        health: panel, XHTTP inbound, tunnel
 sudo filter3xui show          panel URL + login, ports, tunnel hostname, client link
-sudo filter3xui clients       working tunnel links, one per client of the XHTTP inbound
+sudo filter3xui clients       working tunnel links + each client's subscription URL,
+                              one per client of the XHTTP inbound
                               (the panel's own links do not work behind a tunnel)
 sudo filter3xui backup        back up the 3x-ui DB + state on the server
 sudo filter3xui restore       restore (lists on-server backups by number)
