@@ -52,7 +52,7 @@ The token is wrong, expired, or lacks a permission. It needs all three:
 Zone | Zone Settings | Read, Zone | DNS | Edit, Account | Cloudflare
 Tunnel | Edit. Create a fresh one from the prefilled link (the three
 permissions are already filled in, just press Create Token):
-https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
+https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
 and re-run the install — the token is asked for again on every
 run, it is never stored.
 
@@ -175,21 +175,26 @@ It prints one working tunnel link per client of the XHTTP inbound
 shared xhttp path). A client created in the panel UI appears on the
 next run.
 
-## The panel's own subscription does not work behind a tunnel — use the Worker sub
+## The panel's own subscription does not work behind a tunnel — use the sub on your own domain
 
 Same cause as the panel's links: the panel's subscription is generated
 by the same code, so its configs carry the same three problems (panel
 hostname, raw inbound port 13088, empty security). No panel setting
-fixes it. Use the Worker's subscription instead: `sudo filter3xui
-clients` prints each client's sub URL
-(`https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>`).
-Add that URL as a subscription in v2rayNG/Hiddify. The Worker fetches
-the panel's subscription through the tunnel and rewrites every link to
-the tunnel form (tunnel hostname :443, `security=tls`, sni/host/fp,
-the inbound's shared xhttp path). If the Worker was not deployed, the
-installer's token lacked the Workers Scripts permission — create a new
-token from the prefilled link in the README (it has five permissions)
-and re-run the install.
+fixes it. Use the subscription on your own domain instead: `sudo
+filter3xui clients` prints each client's sub URL
+(`https://<sub-host>/<subPath>/<subId>`). Add that URL as a
+subscription in v2rayNG/Hiddify. A small local service on the server
+(`filter3xui-sub.service`) fetches the panel's subscription on
+localhost and rewrites every link to the tunnel form (tunnel hostname
+:443, `security=tls`, sni/host/fp, the inbound's shared xhttp path).
+The panel's own sub address also carries the sub port, which a tunnel
+cannot route by hostname — that is why the sub has its own hostname.
+If the sub URL returns 502, the rewrite service cannot reach the
+panel's sub server: check `sudo systemctl status filter3xui-sub` and
+`sudo journalctl -u filter3xui-sub -n 30`. (v0.3.0 used a Cloudflare
+Worker for this; v0.4.0 replaced it with the local service, so no
+Workers permission is needed and a v0.3.0 Worker, if one exists, is
+unused and can be deleted from the Cloudflare dashboard.)
 
 ## The panel URL fails with ERR_SSL_VERSION_OR_CIPHER_MISMATCH
 

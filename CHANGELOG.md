@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.0 — 2026-12-06
+
+- CHANGED: the subscription no longer uses a Cloudflare Worker. v0.3.0's
+  Worker served the sub on a workers.dev address; the user does not want
+  the sub on a Cloudflare address. v0.4.0 replaces it with a local
+  rewrite service on the server (sub_rewrite.py, Python standard library
+  only, systemd `filter3xui-sub.service` on localhost, first free port
+  in 13090–13099). The tunnel's sub hostname now points at the rewrite
+  service instead of the panel's sub server, and `show` / `clients`
+  print the sub URL on the user's own domain
+  (https://<sub-host>/<subPath>/<subId>). The service reads subPort/
+  subPath and the inbound's shared xhttp path live from the panel DB,
+  so a client created in the panel works with no restart. The panel's
+  own sub address carries the sub port, which a tunnel cannot route by
+  hostname — that is why the sub has its own hostname. A v0.3.0 Worker,
+  if one exists, is unused and can be deleted from the Cloudflare
+  dashboard; the installer no longer deploys one.
+- CHANGED: the API token link is back to THREE permissions (zone read,
+  dns edit, argotunnel edit) — workers_scripts edit and account_settings
+  read are no longer needed. No new token is required; an existing
+  three-permission token works.
+- REMOVED: worker.js and tests/test_worker.mjs.
+- Tests: 188 install tests + 33 sub_rewrite tests, all green.
+
 ## 0.3.0 — 2026-12-06
 
 - NEW: per-user subscriptions, the filtersui pattern. The panel's own

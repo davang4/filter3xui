@@ -8,12 +8,12 @@
 | Tunnel run token | ~/filter3xui/tunnel-token.env | 600 |
 | Cloudflare API token | nowhere — used once, then unset | never stored, printed or logged |
 | Client UUID | ~/filter3xui/state.env, client link | 600 on disk; the link itself is a credential — share it only with the intended client |
-| Client subId | panel DB (inbounds clients), Worker sub URL | the subId is that client's secret — anyone with the sub URL fetches that client's config; the Worker itself holds no panel credentials |
+| Client subId | panel DB (inbounds clients), sub URL on your own domain | the subId is that client's secret — anyone with the sub URL fetches that client's config; the local rewrite service holds no panel credentials |
 
-The subscription Worker (`<tunnel-name>-sub`) has no panel login and
-no API token: it reaches the 3x-ui subscription server through the
-public tunnel hostname, and the per-user subId in the URL is the only
-credential. Do not share a client's sub URL with anyone else.
+The local subscription rewrite service (`filter3xui-sub.service`) has
+no panel login and no API token: it only fetches the panel's
+subscription server on localhost, and the per-user subId in the URL is
+the only credential. Do not share a client's sub URL with anyone else.
 
 Rules the installer follows: a secret is never printed, never logged,
 never pasted into chat, and never written to a file looser than 600.

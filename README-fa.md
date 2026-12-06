@@ -36,14 +36,12 @@ cd filter3xui-main && sudo bash install.sh install
 
 ۱. **توکن API کلادفلر** (پرامپت مخفی). فقط یک بار برای ساخت تانل و DNS
    استفاده می‌شود و هیچ‌جا ذخیره، چاپ یا لاگ نمی‌شود. این لینک را باز
-   کن — پنج دسترسی از قبل پر شده، فقط Create Token را بزن:
-   https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
+   کن — سه دسترسی از قبل پر شده، فقط Create Token را بزن:
+   https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui
    با این دسترسی‌ها:
    - Zone | Zone Settings | Read
    - Zone | DNS | Edit
    - Account | Cloudflare Tunnel | Edit
-   - Account | Workers Scripts | Edit
-   - Account | Account Settings | Read
    - Zone Resources: Include — All zones (یا زون دامنه خودت).
 
    نصب‌کننده توکن را همان‌جا با لیست زون‌ها چک می‌کند و نام اکانت
@@ -86,10 +84,17 @@ cd filter3xui-main && sudo bash install.sh install
   `<دامنه پنل>` ← `http://127.0.0.1:<پورت پنل>` (یا `https://` با
   No TLS Verify وقتی پنل فقط HTTPS سرو می‌کند، مثل نصب قدیمی با SSL —
   scheme از پنلِ در حال اجرا، قبل از اولین PUT تشخیص داده می‌شود)،
+  `<دامنه ساب>` ← `http://127.0.0.1:<پورت بازنویسی>` (سرویس محلی
+  بازنویسی سابسکریپشن، `filter3xui-sub.service`)،
   به علاوه یک قانون `http_status:404` برای بقیه.
+- سرویس محلی بازنویسی سابسکریپشن (sub_rewrite.py، فقط Python استاندارد)
+  را به‌عنوان یک سرویس systemd روی سرور اجرا می‌کند؛ ساب پنل را روی
+  localhost می‌گیرد و به کانفیگ سالم تانلی تبدیل می‌کند (بخش «ساخت
+  کانفیگ در پنل» را ببین). هیچ ورکر کلادفلری استفاده نمی‌شود —
+  سابسکریپشن روی دامنه خودت است.
 - توکن اجرای تانل را از API می‌گیرد و در `~/filter3xui/tunnel-token.env`
   با دسترسی ۶۰۰ می‌نویسد، بدون اینکه هیچ‌جا چاپش کند.
-- هر دو رکورد DNS از نوع CNAME (پروکسی‌شده) را می‌سازد یا به‌روز می‌کند
+- هر سه رکورد DNS از نوع CNAME (پروکسی‌شده) را می‌سازد یا به‌روز می‌کند
   که به `<tunnel-id>.cfargotunnel.com` اشاره کنند.
 
 ## توکن API نداری؟ دو راه جایگزین، به این ترتیب
@@ -115,7 +120,7 @@ cd filter3xui-main && sudo bash install.sh install
  Config:
  vless://<uuid>@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=<uuid>-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main
  Subscription:
- https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>
+ https://<sub-host>/<subPath>/<subId>
 ==================================================
 ```
 
@@ -157,10 +162,13 @@ vless://UUID@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=UUID-vx&se
 می‌دهد، نه سینگ‌باکس.
 
 همچنین `clients` برای هر کلاینت، آدرس سابسکریپشن او را هم چاپ می‌کند
-(`https://<tunnel-name>-sub.<workers-subdomain>.workers.dev/sub/<subId>`).
-آن آدرس را در v2rayNG یا Hiddify به‌عنوان سابسکریپشن اضافه کن؛ ورکر
-کلادفلر ساب پنل را می‌گیرد و به کانفیگ سالم تانلی تبدیل می‌کند.
-از سابسکریپشن خود پنل استفاده نکن — همان سه ایراد لینک‌هایش را دارد.
+(`https://<sub-host>/<subPath>/<subId>`).
+آن آدرس را در v2rayNG یا Hiddify به‌عنوان سابسکریپشن اضافه کن؛ یک
+سرویس کوچک روی خود سرور (`filter3xui-sub.service`) ساب پنل را می‌گیرد
+و به کانفیگ سالم تانلی تبدیل می‌کند. سابسکریپشن روی دامنه خودت است
+(هاست ساب)، نه روی آدرس کلادفلر.
+از سابسکریپشن خود پنل استفاده نکن — همان سه ایراد لینک‌هایش را دارد،
+و آدرسش پورت ساب را هم دارد که تانل نمی‌تواند route کند.
 
 ## سه نکته مهم درباره XHTTP
 

@@ -3,21 +3,21 @@
 # One script, one run: it asks for a Cloudflare API token and the public
 # hostnames, creates the named tunnel + DNS records by API, installs
 # MHSanaei 3x-ui, creates the VLESS-XHTTP inbound (plain, packet-up — the
-# phone-proven settings), starts cloudflared, deploys a Cloudflare Worker
-# that serves each user a rewritten subscription (the panel's own
-# subscription has the same three faults as its direct links, so the
-# Worker fetches it through the tunnel and rewrites it to the tunnel
-# form), and prints the panel URL with username/password plus the client
-# config link and the main client's subscription URL. Without an API
-# token it falls back to a dashboard tunnel run token, or to panel-only
-# install with `filter3xui tunnel-setup` later. Never touches ~/sui-vpn
-# or sui-panel.
+# phone-proven settings), starts cloudflared, starts a small local
+# rewrite service that serves each user a rewritten subscription on the
+# user's OWN domain (the panel's own subscription has the same three
+# faults as its direct links, so the service fetches it from the panel
+# on localhost and rewrites it to the tunnel form), and prints the panel
+# URL with username/password plus the client config link and the main
+# client's subscription URL. Without an API token it falls back to a
+# dashboard tunnel run token, or to panel-only install with
+# `filter3xui tunnel-setup` later. Never touches ~/sui-vpn or sui-panel.
 # One-command install:
 #   curl -fsSL https://github.com/davang4/filter3xui/archive/refs/heads/main.tar.gz | tar xz
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.3.0"
+FILTER3XUI_VERSION="0.4.0"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -36,6 +36,7 @@ XUI_BIN="/usr/local/x-ui/x-ui"
 XUI_DB=${XUI_DB:-/etc/x-ui/x-ui.db}
 CLOUDFLARED_BIN="/usr/local/bin/cloudflared"
 TUNNEL_UNIT="/etc/systemd/system/filter3xui-tunnel.service"
+SUB_UNIT="/etc/systemd/system/filter3xui-sub.service"
 
 # ---------------------------------------------------------------- helpers
 info()  { echo "[filter3xui] $*"; }
@@ -59,9 +60,7 @@ save_state() {
     printf 'SUB_HOST=%s\n' "${SUB_HOST:-}"
     printf 'SUB_SCHEME=%s\n' "${SUB_SCHEME:-http}"
     printf 'SUB_PATH=%s\n' "${SUB_PATH:-}"
-    printf 'WORKER_NAME=%s\n' "${WORKER_NAME:-}"
-    printf 'WORKER_SUBDOMAIN=%s\n' "${WORKER_SUBDOMAIN:-}"
-    printf 'WORKER_URL=%s\n' "${WORKER_URL:-}"
+    printf 'SUB_REWRITE_PORT=%s\n' "${SUB_REWRITE_PORT:-}"
     printf 'XHTTP_PORT=%s\n' "${XHTTP_PORT:-}"
     printf 'XHTTP_MODE=%s\n' "${XHTTP_MODE:-stream-one}"
     printf 'TUNNEL_HOST=%s\n' "${TUNNEL_HOST:-}"
@@ -109,6 +108,17 @@ port_held_by_xui() {
   [ -n "${EXISTING_PANEL_PORT:-}" ] && [ "$port" = "$EXISTING_PANEL_PORT" ] && return 0
   [ -n "${EXISTING_SUB_PORT:-}" ] && [ "$port" = "$EXISTING_SUB_PORT" ] && return 0
   return 1
+}
+
+port_held_by_sub_service() {
+  # port_held_by_sub_service <port> — true when the port is held by our
+  # own subscription rewrite service: the service answers /health with
+  # "ok" on its port. On a re-run the service from the previous install
+  # still holds its port; that port is ours, not a clash, so the
+  # installer keeps it instead of picking a new one (and the ingress
+  # would then point at a port the service is not on).
+  local port="$1"
+  [ "$(curl -s --max-time 2 "http://127.0.0.1:$port/health" 2>/dev/null)" = "ok" ]
 }
 
 first_free_port() {
@@ -248,8 +258,8 @@ db_sub_path() {
   # db_sub_path — prints the subscription base path stored in the 3x-ui
   # DB (settings.subPath), without slashes, or nothing. The panel's
   # subscription is fetched at /<subPath>/<subId> on the sub server, so
-  # the subscription Worker needs this exact value to fetch it through
-  # the tunnel. Same value shapes as db_sub_port: a plain string or a
+  # the rewrite service needs this exact value to fetch it from
+  # the panel's sub server on localhost. Same value shapes as db_sub_port: a plain string or a
   # JSON string.
   [ -f "$XUI_DB" ] || return 0
   XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
@@ -387,8 +397,8 @@ db_xhttp_clients() {
   # The path and mode come from the INBOUND's stream_settings, because
   # every client of one inbound shares the same xhttp path (the inbound
   # was created with the main client's UUID as its path). The subId is
-  # the per-client subscription secret: the subscription Worker serves
-  # /sub/<subId>, so `clients` needs it next to the direct link. Only
+  # the per-client subscription secret: the rewrite service serves
+  # /<subPath>/<subId>, so `clients` needs it next to the direct link. Only
   # the settings/stream_settings columns are read. Returns 1 when the
   # DB, the inbound, or its client list is missing.
   [ -f "$XUI_DB" ] || return 1
@@ -531,138 +541,129 @@ early_sub_scheme() {
   scheme=$(panel_scheme "$SUB_PORT" 2>/dev/null || echo "")
   if [ -n "$scheme" ]; then
     SUB_SCHEME="$scheme"
-    info "existing subscription server serves $SUB_SCHEME — the tunnel ingress will use it"
+    info "existing subscription server serves $SUB_SCHEME — the rewrite service will fetch it that way"
   fi
   return 0
 }
 
-# ---------------------------------------------------------------- subscription Worker
-worker_name() {
-  # worker_name — the Cloudflare Worker name for this install, derived
-  # from the tunnel name: <tunnel-name>-sub, lowercased, only
-  # [a-z0-9_-]. The Worker is idempotent by name: re-running the
-  # installer re-uploads the same script instead of creating a second
-  # Worker, so the subscription URL never changes.
-  printf '%s' "${TUNNEL_NAME:-filter3xui}-sub" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-'
-}
-
-worker_template_path() {
-  # worker_template_path — prints where worker.js (the subscription
-  # Worker template) lives: next to install.sh when running from the
-  # extracted tarball, else the copy saved in the state dir on a
-  # previous install. The installed /usr/local/bin/filter3xui has no
-  # worker.js next to it, so a re-run from the installed command needs
-  # the saved copy.
-  if [ -f "$(dirname "$0")/worker.js" ]; then
-    printf '%s/worker.js' "$(dirname "$0")"
-  elif [ -f "$D/worker-template.js" ]; then
-    printf '%s' "$D/worker-template.js"
+# ---------------------------------------------------------------- subscription rewrite service
+# v0.4.0 replaced the v0.3.0 Cloudflare Worker with a local service:
+# the user wants the subscription on his OWN domain, not a Cloudflare Workers address.
+# address. The service (sub_rewrite.py, stdlib-only Python) runs on
+# localhost under systemd (filter3xui-sub.service) and is served on
+# the subscription hostname through the tunnel on port 443. It fetches
+# the panel's subscription from the panel's sub server on localhost
+# and rewrites every XHTTP link to the tunnel form on every fetch —
+# the same rewrite the Worker did, now on the server itself.
+sub_rewrite_template_path() {
+  # sub_rewrite_template_path — prints where sub_rewrite.py (the
+  # subscription rewrite service) lives: next to install.sh when
+  # running from the extracted tarball, else the copy saved in the
+  # state dir on a previous install. The installed
+  # /usr/local/bin/filter3xui has no sub_rewrite.py next to it, so a
+  # re-run from the installed command needs the saved copy.
+  if [ -f "$(dirname "$0")/sub_rewrite.py" ]; then
+    printf '%s/sub_rewrite.py' "$(dirname "$0")"
+  elif [ -f "$D/sub-rewrite-template.py" ]; then
+    printf '%s' "$D/sub-rewrite-template.py"
   else
     return 1
   fi
 }
 
-render_worker_script() {
-  # render_worker_script <template> <output> — fills the __F3X_*__
-  # placeholders in the Worker template with this install's values and
-  # writes the deployable script. The values are public hostnames and
-  # the inbound's xhttp path — never credentials. The sub path comes
-  # from the panel DB (db_sub_path); the xhttp path from the inbound
-  # (XHTTP_PATH, set by the caller from db_xhttp_clients).
-  local template="$1" output="$2"
-  [ -f "$template" ] || { fail "worker template not found: $template"; return 1; }
-  TUNNEL_HOST="$TUNNEL_HOST" XHTTP_PATH="$XHTTP_PATH" XHTTP_MODE="${XHTTP_MODE:-packet-up}" \
-    SUB_HOST="$SUB_HOST" SUB_PATH="$SUB_PATH" python3 - "$template" "$output" <<'PYEOF'
-import os, sys
-template, output = sys.argv[1], sys.argv[2]
-vals = {
-    "__F3X_TUNNEL_HOST__": os.environ.get("TUNNEL_HOST", ""),
-    "__F3X_XHTTP_PATH__": os.environ.get("XHTTP_PATH", ""),
-    "__F3X_XHTTP_MODE__": os.environ.get("XHTTP_MODE", "packet-up"),
-    "__F3X_SUB_HOST__": os.environ.get("SUB_HOST", ""),
-    "__F3X_SUB_PATH__": os.environ.get("SUB_PATH", ""),
-}
-src = open(template).read()
-missing = [k for k in vals if k not in src]
-if missing:
-    print("worker template is missing placeholders: %s" % ", ".join(missing), file=sys.stderr)
-    raise SystemExit(1)
-for k, v in vals.items():
-    src = src.replace(k, v)
-open(output, "w").write(src)
-PYEOF
-}
-
 sub_url_for() {
-  # sub_url_for <subId> — prints the per-user subscription URL for one
-  # client of the XHTTP inbound: the Worker address + /sub/<subId>.
-  # Prints nothing when the Worker is not deployed yet (no WORKER_URL
-  # in state): the caller then shows only the direct link.
+  # sub_url_for <subId> — the per-user subscription URL on the user's
+  # OWN domain: https://<sub-host>/<subPath>/<subId> (port 443, no
+  # Cloudflare Workers address). The panel's displayed sub URL carries the sub port
+  # (e.g. x3panel.<zone>:2097/...) which a tunnel cannot route — the
+  # ingress routes by hostname, not port — so the sub gets its own
+  # second-level hostname (SUB_HOST) and the local rewrite service
+  # answers it on 443. Prints nothing when the sub hostname or the
+  # sub path is not known yet: the caller then shows only the direct
+  # link.
   local subid="$1"
-  [ -n "${WORKER_URL:-}" ] && [ -n "$subid" ] || return 1
-  printf '%s/sub/%s' "$WORKER_URL" "$subid"
+  [ -n "${SUB_HOST:-}" ] && [ -n "${SUB_PATH:-}" ] && [ -n "$subid" ] || return 1
+  printf 'https://%s/%s/%s' "$SUB_HOST" "$SUB_PATH" "$subid"
 }
 
-deploy_subscription_worker() {
-  # deploy_subscription_worker — the subscription step of the install:
-  # reads the panel's sub path and the inbound's xhttp path from the
-  # panel DB, renders worker.js, and deploys it to Cloudflare Workers
-  # with the same API token (api mode only). On a re-run the same
-  # Worker name is re-uploaded, so the subscription URL never changes.
-  # Returns 0 when the Worker is deployed (or was already deployed and
-  # the URL is in state); returns 1 with a warning — never aborting
-  # the install — when the panel DB, the sub path, or the API is
-  # missing. In non-API mode (dashboard tunnel) the rendered script is
-  # still written to $D/worker.js with manual deploy instructions, so
-  # the user can paste it into the dashboard.
-  local template xhttp_path sub_path worker subdomain
-  template=$(worker_template_path) || { warn "subscription Worker template not found — subscriptions need a re-run from the install tarball"; return 1; }
+deploy_sub_service() {
+  # deploy_sub_service — the subscription step of the install: the
+  # local rewrite service (sub_rewrite.py) on localhost, served on the
+  # user's own domain through the tunnel. Reads the panel's sub path
+  # from the panel DB, writes the systemd unit
+  # (filter3xui-sub.service) with the tunnel hostname + DB path +
+  # sub scheme, and (re)starts it. The service reads subPort/subPath
+  # and the inbound's xhttp path live from the panel DB on every
+  # fetch, so a client created in the panel works with NO service
+  # restart. Returns 0 when the service is up (or was already up);
+  # returns 1 with a warning — never aborting the install — when the
+  # panel DB, the sub path, or the service is missing. A v0.3.0 state
+  # (WORKER_* vars) is ignored: no Worker is deployed and an old
+  # Worker, if one was deployed, is left inert (the install summary
+  # says it can be deleted from the Cloudflare dashboard).
+  local template sub_path
+  template=$(sub_rewrite_template_path) || { warn "subscription rewrite template not found — subscriptions need a re-run from the install tarball"; return 1; }
   # Keep the template for re-runs from the installed command.
-  if [ "$template" != "$D/worker-template.js" ]; then
-    cp "$template" "$D/worker-template.js" 2>/dev/null || warn "could not save the worker template in $D"
+  if [ "$template" != "$D/sub-rewrite-template.py" ]; then
+    cp "$template" "$D/sub-rewrite-template.py" 2>/dev/null || warn "could not save the rewrite template in $D"
   fi
+  cp "$template" "$D/sub_rewrite.py" 2>/dev/null || { warn "could not install sub_rewrite.py in $D"; return 1; }
+  chmod 644 "$D/sub_rewrite.py" 2>/dev/null || true
   sub_path=$(db_sub_path)
   if [ -z "$sub_path" ]; then
-    warn "no subscription path in the panel DB — the subscription Worker cannot be deployed (is the panel up?)"
+    warn "no subscription path in the panel DB — the rewrite service cannot start (is the panel up?)"
     return 1
   fi
   SUB_PATH="$sub_path"
-  xhttp_path=$(db_xhttp_clients 2>/dev/null | head -1 | cut -f3)
-  if [ -z "$xhttp_path" ]; then
-    warn "no XHTTP inbound in the panel DB — the subscription Worker cannot be deployed (create the inbound first)"
+  # The inbound must exist, or the service has nothing to rewrite.
+  if ! db_xhttp_clients >/dev/null 2>&1; then
+    warn "no XHTTP inbound in the panel DB — the rewrite service cannot start (create the inbound first)"
     return 1
   fi
-  XHTTP_PATH="$xhttp_path"
+  SUB_REWRITE_PORT=${SUB_REWRITE_PORT:-$(first_free_port 13090 13099 || echo "")}
+  [ -n "$SUB_REWRITE_PORT" ] || { fail "no free port in 13090-13099 for the rewrite service"; return 1; }
   save_state
-  render_worker_script "$template" "$D/worker.js" || return 1
-  if [ "$CF_MODE" != "api" ] || [ -z "${CF_API_TOKEN:-}" ] || [ -z "${CF_ACCOUNT_ID:-}" ]; then
-    warn "no Cloudflare API token — the subscription Worker was rendered to $D/worker.js but NOT deployed"
-    warn "deploy it by hand: Workers & Pages -> Create Worker -> paste $D/worker.js -> Deploy, then set WORKER_URL in $STATE to https://<name>.<subdomain>.workers.dev"
-    return 1
-  fi
-  worker=$(worker_name)
-  WORKER_NAME="$worker"
-  subdomain=$(cf_workers_subdomain "$CF_ACCOUNT_ID") || { warn "could not read the account's workers.dev subdomain — the Worker cannot be deployed"; return 1; }
-  if [ -z "$subdomain" ]; then
-    warn "this Cloudflare account has no workers.dev subdomain yet — register one in the dashboard (Workers & Pages -> Settings) and re-run the install"
-    return 1
-  fi
-  WORKER_SUBDOMAIN="$subdomain"
-  cf_deploy_worker "$CF_ACCOUNT_ID" "$worker" "$D/worker.js" || return 1
-  info "subscription Worker deployed: $worker"
-  cf_enable_worker_subdomain "$CF_ACCOUNT_ID" "$worker" || warn "could not enable the workers.dev route for $worker — the subscription URL may not answer yet"
-  WORKER_URL="https://${worker}.${subdomain}.workers.dev"
-  save_state
-  # Best-effort live check: the workers.dev route can take a moment to
-  # appear. A failure here only warns — the URL is still the right one
-  # to use once the route propagates.
-  local code
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$WORKER_URL/" 2>/dev/null || echo "000")
-  case "$code" in
-    200) info "subscription Worker answers at $WORKER_URL" ;;
-    *) warn "subscription Worker does not answer yet at $WORKER_URL (HTTP $code) — try the URL again in a minute; if it stays down, check the Worker in the dashboard" ;;
-  esac
-  return 0
+  # Write the unit. The service only needs the tunnel hostname, the DB
+  # path, the inbound locator, the public sub hostname (for the
+  # geoip-ir URL in the sing-box profile) and the sub server's scheme
+  # — subPort, subPath and the inbound's xhttp path are read live from
+  # the DB on every fetch.
+  cat > "$SUB_UNIT" <<EOF
+[Unit]
+Description=filter3xui subscription rewrite service
+After=network-online.target x-ui.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=F3X_TUNNEL_HOST=$TUNNEL_HOST
+Environment=F3X_XUI_DB=$XUI_DB
+Environment=F3X_INBOUND_ID=${INBOUND_ID:-}
+Environment=F3X_XHTTP_PORT=${XHTTP_PORT:-}
+Environment=F3X_SUB_HOST=$SUB_HOST
+Environment=F3X_SUB_SCHEME=${SUB_SCHEME:-http}
+ExecStart=/usr/bin/python3 $D/sub_rewrite.py $SUB_REWRITE_PORT
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable filter3xui-sub.service 2>/dev/null || true
+  systemctl restart filter3xui-sub.service 2>/dev/null || systemctl start filter3xui-sub.service
+  # Live check: /health must answer "ok".
+  local i
+  for i in $(seq 1 10); do
+    if [ "$(curl -s --max-time 2 "http://127.0.0.1:$SUB_REWRITE_PORT/health" 2>/dev/null)" = "ok" ]; then
+      info "subscription rewrite service is up on 127.0.0.1:$SUB_REWRITE_PORT (https://$SUB_HOST/$SUB_PATH/<subId>)"
+      save_state
+      return 0
+    fi
+    sleep 1
+  done
+  warn "subscription rewrite service did not answer on 127.0.0.1:$SUB_REWRITE_PORT — check: journalctl -u filter3xui-sub.service -n 30"
+  return 1
 }
 
 effective_panel_port() {
@@ -1168,12 +1169,14 @@ build_tunnel_config_json() {
   # http unless the panel serves HTTPS only (pre-existing install with
   # SSL): then the panel rule uses https:// with noTLSVerify (the panel
   # cert is self-signed, cloudflared must not verify it) — otherwise
-  # the panel URL through the tunnel 502s. The sub rule is the same
-  # shape for the subscription server: it is only included when a sub
-  # hostname is given, and it also needs https + noTLSVerify when the
-  # sub server serves HTTPS only (a pre-existing install whose sub
-  # server has a cert configured — proven live 2026-12-05: "Sub server
-  # running HTTPS on [::]:2097").
+  # the panel URL through the tunnel 502s. The sub rule points at the
+  # local rewrite service (plain HTTP on the rewrite port), never
+  # directly at the panel's sub server; it is only included when a sub
+  # hostname is given. The panel's sub server scheme (https on a
+  # pre-existing install with a cert — proven live 2026-12-05: "Sub
+  # server running HTTPS on [::]:2097") only matters to the rewrite
+  # service, which fetches from it on localhost (scheme from state,
+  # SUB_SCHEME).
   python3 -c 'import json,sys
 xh, xp, ph, pp = sys.argv[1:5]
 ps = sys.argv[5] if len(sys.argv) > 5 else "http"
@@ -1236,81 +1239,6 @@ print(r if isinstance(r, str) else r.get("token", ""))
 ' 2>/dev/null
 }
 
-# ---------------------------------------------------------------- Workers API
-# The subscription Worker is deployed with the same API token the
-# installer already collects (Workers Scripts Edit + Account Settings
-# Read — see the prefilled token link in cmd_install step 1). The
-# upload is a multipart module upload (metadata + worker.js), the same
-# shape the filtersui installer has used in production since 2024-11:
-# a plain `Content-Type: application/javascript` PUT only works for
-# service-worker-format scripts, while worker.js is an ES module
-# (export default { fetch }). The token is passed through a mode-600
-# curl config file, never on the command line.
-cf_workers_subdomain() {
-  # cf_workers_subdomain <account-id> — prints the account's
-  # workers.dev subdomain (e.g. the part of <name>.<subdomain>.
-  # workers.dev), or nothing when the account has none yet. A Worker
-  # without a subdomain has no fixed address, so the installer cannot
-  # print a subscription URL for it.
-  local account="$1" body
-  body=$(cf_call GET "/accounts/$account/workers/subdomain") || return 1
-  printf '%s' "$body" | python3 -c 'import json,sys
-d = json.load(sys.stdin)
-r = d.get("result", {}) or {}
-print(r.get("subdomain", "") if isinstance(r, dict) else "")
-' 2>/dev/null
-}
-
-cf_deploy_worker() {
-  # cf_deploy_worker <account-id> <name> <script-file> — uploads (or
-  # re-uploads, on a re-run) the Worker script as an ES module. Prints
-  # nothing; returns 0 only when the API answers success:true. The
-  # script file is the rendered worker.js (placeholders already filled
-  # in by render_worker_script).
-  local account="$1" name="$2" file="$3" cfg meta resp ok
-  [ -f "$file" ] || { fail "worker script not found: $file"; return 1; }
-  cfg=$(mktemp) || return 1
-  chmod 600 "$cfg"
-  printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" > "$cfg"
-  meta=$(mktemp) || { rm -f "$cfg"; return 1; }
-  printf '{"main_module":"worker.js","compatibility_date":"2025-01-01"}' > "$meta"
-  resp=$(curl -sS --max-time 60 -K "$cfg" -X PUT \
-    -F "metadata=@$meta;type=application/json" \
-    -F "worker.js=@$file;type=application/javascript+module" \
-    "$CF_API_BASE/accounts/$account/workers/scripts/$name" 2>/dev/null) || { rm -f "$cfg" "$meta"; fail "Cloudflare Workers API request failed (network)"; return 1; }
-  rm -f "$cfg" "$meta"
-  [ -n "$resp" ] || { fail "Cloudflare Workers API returned an empty response"; return 1; }
-  ok=$(printf '%s' "$resp" | python3 -c 'import json,sys
-try:
-    print(1 if json.load(sys.stdin).get("success") else 0)
-except Exception:
-    print(0)
-' 2>/dev/null)
-  if [ "$ok" != "1" ]; then
-    local errs
-    errs=$(printf '%s' "$resp" | python3 -c 'import json,sys
-try:
-    d = json.load(sys.stdin)
-    print("; ".join(str(e.get("message", "")) for e in d.get("errors", []) if e.get("message")))
-except Exception:
-    pass
-' 2>/dev/null)
-    fail "Cloudflare Workers API error (PUT workers/scripts/$name): ${errs:-unknown error}"
-    return 1
-  fi
-  return 0
-}
-
-cf_enable_worker_subdomain() {
-  # cf_enable_worker_subdomain <account-id> <name> — enables the
-  # workers.dev route for the Worker (POST .../subdomain
-  # {"enabled":true}). Best effort: a Worker uploaded by API is
-  # usually reachable on workers.dev already, so a failure here only
-  # warns instead of aborting the install.
-  local account="$1" name="$2"
-  cf_call POST "/accounts/$account/workers/scripts/$name/subdomain" '{"enabled":true}' >/dev/null
-}
-
 cf_ensure_dns() {
   # cf_ensure_dns <zone-id> <name> <tunnel-id> — create or update the
   # proxied CNAME <name> -> <tunnel-id>.cfargotunnel.com. Idempotent:
@@ -1350,9 +1278,9 @@ cf_setup_all() {
   # Creates (or reuses, on a re-run) the tunnel, sets the full ingress,
   # fetches the run token and creates the DNS records. Needs CF_API_TOKEN,
   # TUNNEL_HOST, PANEL_HOST, TUNNEL_NAME, XHTTP_PORT, PANEL_PORT. When
-  # SUB_HOST is set (and SUB_PORT known), the ingress also carries the
-  # subscription rule and the sub DNS record is created: the subscription
-  # Worker fetches the panel's sub server through that hostname. Without
+  # SUB_HOST is set (and SUB_REWRITE_PORT known), the ingress also
+  # carries the subscription rule and the sub DNS record is created:
+  # the local rewrite service is served on that hostname. Without
   # a sub hostname the ingress keeps the v0.2.x two-rule shape. Sets
   # TUNNEL_ID. Returns 1 on any failure (the caller falls back to the
   # dashboard path instead of blocking the panel install).
@@ -1385,9 +1313,9 @@ cf_setup_all() {
     TUNNEL_ID=$(cf_create_tunnel "$account_id" "$TUNNEL_NAME") || { fail "could not create tunnel $TUNNEL_NAME (does a tunnel with this name already exist? pick another name with TUNNEL_NAME)"; return 1; }
     info "tunnel created: $TUNNEL_NAME ($TUNNEL_ID)"
   fi
-  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}" || return 1
+  cf_set_ingress "$account_id" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_REWRITE_PORT:-}" "http" || return 1
   if [ -n "${SUB_HOST:-}" ]; then
-    info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT, $SUB_HOST -> ${SUB_SCHEME:-http}://127.0.0.1:${SUB_PORT:-?}"
+    info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT, $SUB_HOST -> http://127.0.0.1:${SUB_REWRITE_PORT:-?}"
   else
     info "tunnel ingress set: $TUNNEL_HOST -> 127.0.0.1:$XHTTP_PORT, $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
   fi
@@ -1605,7 +1533,7 @@ warn_sub_host_depth() {
   # warn_panel_host_depth, for the subscription hostname: a sub
   # hostname nested under the tunnel hostname (e.g. sub.x3.example.com
   # under x3.example.com) has NO valid edge certificate on the free
-  # plan, so the Worker cannot fetch the sub server through the tunnel
+  # plan, so the subscription URL cannot be fetched through the tunnel
   # and every subscription breaks. Warns and suggests the sibling
   # name (<first-label>sub.<parent>); a warning, not a refusal, because
   # a paid Advanced Certificate covers deeper names.
@@ -1614,7 +1542,7 @@ warn_sub_host_depth() {
     *."$tunnel")
       suggest=$(sibling_host "$tunnel" "sub")
       warn "subscription hostname $host is a subdomain of the tunnel hostname $tunnel"
-      warn "Cloudflare's free Universal SSL wildcard (*.zone) covers only ONE label below the zone — it does NOT cover $host, so the edge has no valid certificate for it (ERR_SSL_VERSION_OR_CIPHER_MISMATCH) and the subscription Worker cannot reach the sub server: every subscription will fail."
+      warn "Cloudflare's free Universal SSL wildcard (*.zone) covers only ONE label below the zone — it does NOT cover $host, so the edge has no valid certificate for it (ERR_SSL_VERSION_OR_CIPHER_MISMATCH) and the subscription URL will fail in the client app: every subscription will fail."
       warn "Use a second-level hostname instead, e.g. $suggest (same parent domain, one label below the zone)."
       ;;
   esac
@@ -1624,6 +1552,17 @@ warn_sub_host_depth() {
 cmd_install() {
   need_root || return 1
   load_state
+  # v0.3.0 -> v0.4.0 migration: a state with a Worker name/URL means the
+  # subscription used to go through a Cloudflare Worker. v0.4.0 serves
+  # it locally on the user's own domain instead. Do NOT delete the old
+  # Worker from the API (that needs Workers permission); leave it inert
+  # and tell the user it can be deleted from the Cloudflare dashboard.
+  local migrated_from_worker=0 old_worker_name="${WORKER_NAME:-}"
+  if [ -n "${WORKER_URL:-}" ] || [ -n "$old_worker_name" ]; then
+    migrated_from_worker=1
+    info "migrating from the v0.3.0 Cloudflare Worker subscription (${old_worker_name:-unnamed}) to the local rewrite service on your own domain"
+  fi
+  WORKER_NAME=""; WORKER_URL=""; WORKER_SUBDOMAIN=""
   command -v curl >/dev/null || { fail "curl is required"; return 1; }
   command -v python3 >/dev/null || { fail "python3 is required"; return 1; }
   mkdir -p "$D" "$BACKUP_DIR"
@@ -1638,18 +1577,15 @@ cmd_install() {
     echo "named tunnel and both DNS records for you, then forgets it."
     echo "Open this link - it prefills the permissions, just press"
     echo "Create Token, then copy the token back here:"
-    echo "  https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%5D&accountId=*&zoneId=all&name=filter3xui"
+    echo "  https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22argotunnel%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=filter3xui"
     echo "Permissions the link prefills (all zones, all accounts):"
     echo "     Zone | Zone Settings | Read"
     echo "     Zone | DNS           | Edit"
     echo "     Account | Cloudflare Tunnel | Edit"
-    echo "     Account | Workers Scripts   | Edit"
-    echo "     Account | Account Settings  | Read"
-    echo "The Workers permissions deploy the per-user subscription Worker;"
-    echo "without them the installer still works, but there are no"
-    echo "subscription URLs — only direct links (see 'clients'). A token"
-    echo "made with the older link (no Workers permissions) cannot deploy"
-    echo "the Worker: create a new one from the link above."
+    echo "The token is only for the tunnel + DNS (three permissions)."
+    echo "Subscriptions need no Workers permission — the rewrite service"
+    echo "runs on this server, not on Cloudflare Workers. A token made"
+    echo "with the older link works fine; no new token is needed."
     echo "Leave it empty if you do not have one: the tunnel can be created"
     echo "in the dashboard instead (the installer will ask for its run token)."
     ask_hidden CF_API_TOKEN "Cloudflare API token (hidden, empty to skip): "
@@ -1674,12 +1610,11 @@ cmd_install() {
     ask_with_default PANEL_HOST "Panel hostname" "panel.$TUNNEL_HOST"
   done
   warn_panel_host_depth "$PANEL_HOST" "$TUNNEL_HOST"
-  # The subscription hostname: the subscription Worker fetches the
-  # panel's sub server through this tunnel hostname (a separate rule,
-  # because the sub server is a separate server on its own port — the
-  # panel web server does NOT serve the sub endpoint). It must be a
-  # second-level hostname like the panel one (see warn_sub_host_depth);
-  # the default is the sibling <first-label>sub.<parent>.
+  # The subscription hostname: the local rewrite service is served on
+  # this tunnel hostname (a separate rule — the rewrite service is a
+  # separate server on its own port). It must be a second-level
+  # hostname like the panel one (see warn_sub_host_depth); the default
+  # is the sibling <first-label>sub.<parent>.
   ask_with_default SUB_HOST "Subscription hostname" "$(sibling_host "$TUNNEL_HOST" "sub")"
   while ! valid_hostname "$SUB_HOST"; do
     warn "not a valid hostname: $SUB_HOST"
@@ -1734,6 +1669,19 @@ cmd_install() {
     [ -n "$SUB_PORT" ] || { fail "no free port in 2097-2120 for the subscription server"; return 1; }
     info "subscription port: $SUB_PORT"
   fi
+  # The rewrite service port (13090-13099): on a re-run, keep the port
+  # already stored in state when it is free or held by our own service
+  # (it answers /health); otherwise pick the first free one. The
+  # ingress (step 4) points the sub hostname at this port, so it must
+  # be picked before the Cloudflare setup.
+  if [ -n "${SUB_REWRITE_PORT:-}" ] && { port_free "$SUB_REWRITE_PORT" || port_held_by_sub_service "$SUB_REWRITE_PORT"; }; then
+    info "keeping rewrite service port $SUB_REWRITE_PORT"
+  else
+    [ -n "${SUB_REWRITE_PORT:-}" ] && warn "rewrite service port $SUB_REWRITE_PORT is taken — picking a free one"
+    SUB_REWRITE_PORT=$(first_free_port 13090 13099 || echo "")
+    [ -n "$SUB_REWRITE_PORT" ] || { fail "no free port in 13090-13099 for the rewrite service"; return 1; }
+    info "rewrite service port: $SUB_REWRITE_PORT"
+  fi
   require_xhttp_port "$XHTTP_PORT" || return 1
 
   # Detect the panel scheme early when a panel is already running, so
@@ -1750,8 +1698,8 @@ cmd_install() {
   # NOTE: the API token is NOT unset here. It lives only in this shell
   # variable — never stored, printed or logged — and the install still
   # needs it later: the ingress re-PUTs after the upstream install (the
-  # panel port correction and the scheme corrections) and the
-  # subscription Worker deploy call the API too. Unsetting it here broke
+  # panel port correction and the scheme corrections) call the API too.
+  # Unsetting it here broke
   # the scheme re-PUT with "Missing X-Auth-Key, X-Auth-Email or
   # Authorization headers" (proven 2026-12-05). It is unset at the very
   # end of cmd_install, once the install is done.
@@ -1773,8 +1721,7 @@ cmd_install() {
     echo "    $TUNNEL_HOST -> http://127.0.0.1:$XHTTP_PORT"
     echo "    $PANEL_HOST -> ${PANEL_SCHEME:-http}://127.0.0.1:$PANEL_PORT"
     [ "${PANEL_SCHEME:-http}" = "https" ] && echo "  (the panel serves HTTPS only: use https and enable No TLS Verify)"
-    echo "    $SUB_HOST -> ${SUB_SCHEME:-http}://127.0.0.1:$SUB_PORT"
-    [ "${SUB_SCHEME:-http}" = "https" ] && echo "  (the subscription server serves HTTPS only: use https and enable No TLS Verify)"
+    echo "    $SUB_HOST -> http://127.0.0.1:$SUB_REWRITE_PORT  (the local rewrite service, always plain HTTP)"
     echo "  (DNS is created automatically with the public hostname.)"
     local run_token
     ask_hidden run_token "Tunnel run token from the dashboard (hidden, empty to skip the tunnel for now): "
@@ -1826,7 +1773,7 @@ cmd_install() {
     info "panel is on :$PANEL_PORT (existing install kept its port), using that instead of the requested :$requested_panel_port"
     save_state
     if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}"; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "${SUB_HOST:-}" "${SUB_REWRITE_PORT:-}" "http"; then
         info "tunnel ingress updated: $PANEL_HOST -> 127.0.0.1:$PANEL_PORT"
       else
         warn "could not update the tunnel ingress for the panel port — fix it in the dashboard (Zero Trust -> Networks -> Tunnels -> $TUNNEL_NAME)"
@@ -1843,7 +1790,7 @@ cmd_install() {
   # 502s. Re-PUT the ingress with the detected scheme when it is https.
   if [ "${PANEL_SCHEME:-http}" = "https" ]; then
     if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "https" "${SUB_HOST:-}" "${SUB_PORT:-}" "${SUB_SCHEME:-http}"; then
+      if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "https" "${SUB_HOST:-}" "${SUB_REWRITE_PORT:-}" "http"; then
         info "tunnel ingress updated: $PANEL_HOST -> https://127.0.0.1:$PANEL_PORT (panel serves HTTPS only)"
       else
         warn "could not update the tunnel ingress for the panel scheme — set the panel public hostname to https://127.0.0.1:$PANEL_PORT with No TLS Verify in the dashboard"
@@ -1855,23 +1802,18 @@ cmd_install() {
   # The same scheme check for the subscription server: it restarts with
   # the panel, and a pre-existing install with a cert serves it over
   # HTTPS. Re-detect now (the early detection ran before the reinstall)
-  # and re-PUT the full ingress when the scheme changed — every re-PUT
-  # carries ALL rules, or the sub rule would be wiped by the PUT.
+  # and save it — the rewrite service fetches from the sub server on
+  # localhost with this scheme, so it must be right before the service
+  # is deployed (step 9). The tunnel ingress does NOT depend on it
+  # any more: the sub rule points at the rewrite service (plain HTTP),
+  # so there is no ingress re-PUT here.
   if [ -n "${SUB_HOST:-}" ]; then
     local detected_sub_scheme
     detected_sub_scheme=$(panel_scheme "$SUB_PORT" 2>/dev/null || echo "")
     if [ -n "$detected_sub_scheme" ] && [ "$detected_sub_scheme" != "${SUB_SCHEME:-http}" ]; then
       SUB_SCHEME="$detected_sub_scheme"
       save_state
-      if [ "$CF_MODE" = "api" ] && [ -n "${TUNNEL_ID:-}" ] && [ -n "${CF_ACCOUNT_ID:-}" ]; then
-        if cf_set_ingress "$CF_ACCOUNT_ID" "$TUNNEL_ID" "$TUNNEL_HOST" "$XHTTP_PORT" "$PANEL_HOST" "$PANEL_PORT" "${PANEL_SCHEME:-http}" "$SUB_HOST" "$SUB_PORT" "$SUB_SCHEME"; then
-          info "tunnel ingress updated: $SUB_HOST -> $SUB_SCHEME://127.0.0.1:$SUB_PORT (subscription server serves $SUB_SCHEME)"
-        else
-          warn "could not update the tunnel ingress for the subscription scheme — set the subscription public hostname to $SUB_SCHEME://127.0.0.1:$SUB_PORT with No TLS Verify in the dashboard"
-        fi
-      elif [ "$CF_MODE" = "manual" ]; then
-        warn "subscription server serves $SUB_SCHEME — set the subscription public hostname to $SUB_SCHEME://127.0.0.1:$SUB_PORT with No TLS Verify in the dashboard"
-      fi
+      info "subscription server serves $SUB_SCHEME — the rewrite service will fetch it that way"
     fi
   fi
 
@@ -1928,19 +1870,23 @@ cmd_install() {
     echo "    sudo filter3xui tunnel-setup"
   fi
 
-  # --- 9. The per-user subscription Worker: the panel's own
+  # --- 9. The per-user subscription rewrite service: the panel's own
   # subscription has the same three faults as its direct links, so the
-  # Worker fetches it through the tunnel and rewrites it to the tunnel
-  # form on every fetch (the filtersui pattern). A failure here never
-  # aborts the install: the direct links still work, and `clients`
-  # shows only those until the Worker is deployed.
-  deploy_subscription_worker || warn "subscription Worker not deployed — direct links still work; re-run install with a Cloudflare API token to get per-user subscription URLs"
+  # local service fetches it from the panel on localhost and rewrites
+  # it to the tunnel form on every fetch. A failure here never aborts
+  # the install: the direct links still work, and `clients` shows only
+  # those until the service is up.
+  deploy_sub_service || warn "subscription rewrite service not started — direct links still work; re-run install to start it and get per-user subscription URLs"
 
   # --- 10. The deliverable.
   print_summary
+  if [ "$migrated_from_worker" = "1" ]; then
+    echo " Note: the v0.3.0 Cloudflare Worker (${old_worker_name:-unnamed}) is no longer used —"
+    echo " subscriptions are now served by the local rewrite service on your own domain."
+    echo " The old Worker is inert; delete it from the Cloudflare dashboard if you want."
+  fi
   # The API token is only forgotten now that the install is fully done
-  # (see step 4): the ingress re-PUTs and the Worker deploy above still
-  # needed it.
+  # (see step 4): the ingress re-PUTs above still needed it.
   unset CF_API_TOKEN
 }
 
@@ -2001,8 +1947,8 @@ cmd_show() {
   print_summary
   echo
   echo "Sub port: ${SUB_PORT:-?}  (the installer picks a free one; s-ui already holds 2096 on a shared server)"
-  echo "Sub host: ${SUB_HOST:-?}  (the subscription Worker fetches the panel sub server through this tunnel hostname)"
-  echo "Worker:   ${WORKER_URL:-not deployed — re-run install with a Cloudflare API token}"
+  echo "Sub host: ${SUB_HOST:-?}  (the local rewrite service serves each user's subscription on this hostname)"
+  echo "Sub svc:  filter3xui-sub.service on 127.0.0.1:${SUB_REWRITE_PORT:-?}  ($(systemctl is-active filter3xui-sub.service 2>/dev/null || echo inactive))"
   echo "XHTTP:    127.0.0.1:${XHTTP_PORT:-?}  (inbound ${INBOUND_ID:-?}, VLESS ${VLESS_ENC:-?}, mode ${XHTTP_MODE:-?})"
   echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
@@ -2024,11 +1970,11 @@ cmd_clients() {
   # changes the HOST — the port stays 13088 and security stays empty.
   # So after creating a user in the panel UI, run this to get that
   # user's working link and subscription URL; paste either into v2rayNG
-  # or Hiddify. The subscription URL goes through the subscription
-  # Worker (worker.js), which rewrites the panel's subscription to the
-  # tunnel form on every fetch — the same pattern as filtersui's sui-sub
-  # Worker. When the Worker is not deployed yet, only the direct link
-  # is shown (re-run install with a Cloudflare API token to deploy it).
+  # or Hiddify. The subscription URL goes through the local rewrite
+  # service (sub_rewrite.py), which fetches the panel's subscription
+  # from the panel on localhost and rewrites it to the tunnel form on
+  # every fetch. When the service is not running yet, only the direct
+  # link is shown (re-run install to start it).
   load_state
   print_banner
   if [ -z "${TUNNEL_HOST:-}" ]; then
@@ -2056,8 +2002,8 @@ cmd_clients() {
       echo
     fi
   done <<< "$lines"
-  if [ -z "${WORKER_URL:-}" ]; then
-    warn "the subscription Worker is not deployed — re-run install with a Cloudflare API token to get per-user subscription URLs"
+  if [ -z "${SUB_REWRITE_PORT:-}" ] || ! systemctl is-active --quiet filter3xui-sub.service 2>/dev/null; then
+    warn "the subscription rewrite service is not running — re-run install to start it and get per-user subscription URLs (direct links above still work)"
   fi
   return 0
 }
@@ -2074,6 +2020,10 @@ cmd_status() {
   fi
   if [ -n "${XHTTP_PORT:-}" ]; then
     ss -tln 2>/dev/null | grep -q ":$XHTTP_PORT "; check "XHTTP inbound listening on $XHTTP_PORT" "$?"
+  fi
+  if [ -n "${SUB_REWRITE_PORT:-}" ]; then
+    systemctl is-active --quiet filter3xui-sub.service 2>/dev/null; check "subscription rewrite service" "$?"
+    [ "$(curl -s --max-time 5 "http://127.0.0.1:$SUB_REWRITE_PORT/health" 2>/dev/null)" = "ok" ]; check "rewrite service answers /health on $SUB_REWRITE_PORT" "$?"
   fi
   systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; check "tunnel service" "$?"
   if systemctl is-active --quiet filter3xui-tunnel.service 2>/dev/null; then
@@ -2125,13 +2075,15 @@ cmd_restore() {
 cmd_uninstall() {
   need_root || return 1
   echo "This removes ONLY filter3xui: the 3x-ui panel, its DB, the tunnel"
-  echo "service and ~/filter3xui. It never touches ~/sui-vpn or sui-panel."
+  echo "service, the subscription rewrite service and ~/filter3xui. It never"
+  echo "touches ~/sui-vpn or sui-panel."
   read -r -p "Uninstall filter3xui? [y/N] " yn
   case "$yn" in y|Y) ;; *) echo "aborted"; return 0 ;; esac
   backup_before_change
   systemctl disable --now filter3xui-tunnel.service 2>/dev/null || true
+  systemctl disable --now filter3xui-sub.service 2>/dev/null || true
   systemctl disable --now x-ui.service 2>/dev/null || true
-  rm -f "$TUNNEL_UNIT"
+  rm -f "$TUNNEL_UNIT" "$SUB_UNIT"
   systemctl daemon-reload
   rm -rf "$XUI_DIR" /etc/x-ui /usr/local/bin/filter3xui
   info "filter3xui removed. Backups in $TARGET_HOME/filter3xui-backup-*.tar.gz were kept."

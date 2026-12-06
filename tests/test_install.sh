@@ -293,8 +293,6 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"success": True, "errors": [], "messages": [], "result": "SECRET-RUN-TOKEN-XYZ"})
         elif self.path == '/client/v4/accounts/acc-1/cfd_tunnel/tun-1':
             self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "tun-1", "name": "filter3xui"}})
-        elif self.path == '/client/v4/accounts/acc-1/workers/subdomain':
-            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"subdomain": "testsub"}})
         else:
             self.send_response(404); self.end_headers()
     def do_POST(self):
@@ -307,8 +305,6 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "tun-1", "name": "filter3xui"}})
         elif self.path == '/client/v4/zones/zone-1/dns_records':
             self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "dns-1"}})
-        elif self.path == '/client/v4/accounts/acc-1/workers/scripts/filter3xui-sub/subdomain':
-            self._json(200, {"success": True, "errors": [], "messages": [], "result": {}})
         else:
             self.send_response(404); self.end_headers()
     def do_PUT(self):
@@ -321,8 +317,6 @@ class H(BaseHTTPRequestHandler):
             self._json(200, {"success": True, "errors": [], "messages": [], "result": {}})
         elif self.path == '/client/v4/zones/zone-1/dns_records/dns-1':
             self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "dns-1"}})
-        elif self.path == '/client/v4/accounts/acc-1/workers/scripts/filter3xui-sub':
-            self._json(200, {"success": True, "errors": [], "messages": [], "result": {"id": "filter3xui-sub"}})
         else:
             self.send_response(404); self.end_headers()
     def log_message(self, *a):
@@ -406,12 +400,13 @@ if ask_port PORT_TEST "Port" "2053" </dev/null 2>/dev/null; then bad "ask_port m
 # gmail, no public IPv4 address (only the localhost 127.0.0.1 the
 # installer itself uses), no numbered-server reference, no old tunnel
 # name. For workers.dev the pattern is a CONCRETE label before it
-# ([A-Za-z0-9_-]+\.workers\.dev): v0.3.0 legitimately builds Worker
-# URLs, so the bare platform string and the variable/placeholder forms
-# (${subdomain}.workers.dev, <name>.<subdomain>.workers.dev) must pass —
+# ([A-Za-z0-9_-]+\.workers\.dev): v0.4.0 builds no Worker URLs at
+# all, but the migration note legitimately mentions the bare platform
+# string, and docs may use a variable (\${subdomain}.workers.dev) or a
+# placeholder (<name>.<subdomain>.workers.dev) — those must pass, while
 # only a real leaked subdomain (a literal label directly before
 # .workers.dev) fails.
-PERSONAL_HITS=$(grep -rInE '\.loc\.cc|[A-Za-z0-9-]+\.ir([^A-Za-z0-9]|$)|gmail|[A-Za-z0-9_-]+\.workers\.dev|server [123]\b|xhttp-tunnel' install.sh worker.js README.md README-fa.md docs/ CHANGELOG.md 2>/dev/null || true)
+PERSONAL_HITS=$(grep -rInE '\.loc\.cc|[A-Za-z0-9-]+\.ir([^A-Za-z0-9]|$)|gmail|[A-Za-z0-9_-]+\.workers\.dev|server [123]\b|xhttp-tunnel' install.sh sub_rewrite.py README.md README-fa.md docs/ CHANGELOG.md 2>/dev/null || true)
 OTHER_IPS=$(grep -rEoh '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' install.sh README.md README-fa.md docs/ CHANGELOG.md 2>/dev/null | grep -v '^127\.0\.0\.1$' | sort -u || true)
 if [ -n "$PERSONAL_HITS" ] || [ -n "$OTHER_IPS" ]; then
   bad "personal values found in the repo: ${PERSONAL_HITS:-} ${OTHER_IPS:-}"
@@ -1259,8 +1254,9 @@ case "$OUT" in *'ERR_SSL_VERSION_OR_CIPHER_MISMATCH'*'x3sub.example.com'*) ok "t
 OUT=$(warn_sub_host_depth "x3sub.example.com" "x3.example.com" 2>&1)
 [ -z "$OUT" ] && ok "second-level sub hostname does not warn" || bad "second-level sub hostname does not warn (got [$OUT])"
 # 29d. Ingress JSON with the sub rule: four rules in order (xhttp,
-# panel, sub, 404); the sub rule also takes https + noTLSVerify.
-if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2053 http sub.vpn.example.com 2097 http > /tmp/f3x-ingress-sub.json \
+# panel, sub, 404); the sub rule points at the LOCAL rewrite service
+# (plain HTTP on the rewrite port), never at the panel's sub server.
+if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2053 http sub.vpn.example.com 13090 http > /tmp/f3x-ingress-sub.json \
   && python3 -c '
 import json
 d = json.load(open("/tmp/f3x-ingress-sub.json"))
@@ -1268,19 +1264,20 @@ ing = d["config"]["ingress"]
 assert len(ing) == 4, ing
 assert ing[0] == {"hostname": "vpn.example.com", "service": "http://127.0.0.1:13088"}, ing[0]
 assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "http://127.0.0.1:2053"}, ing[1]
-assert ing[2] == {"hostname": "sub.vpn.example.com", "service": "http://127.0.0.1:2097"}, ing[2]
+assert ing[2] == {"hostname": "sub.vpn.example.com", "service": "http://127.0.0.1:13090"}, ing[2]
 assert ing[3] == {"service": "http_status:404"}, ing[3]
-'; then ok "ingress JSON carries the sub rule + 404 catch-all"; else bad "ingress JSON carries the sub rule + 404 catch-all"; fi
-if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2020 https sub.vpn.example.com 2097 https > /tmp/f3x-ingress-sub-https.json \
+'; then ok "ingress JSON carries the sub rule to the rewrite port + 404 catch-all"; else bad "ingress JSON carries the sub rule to the rewrite port + 404 catch-all"; fi
+if build_tunnel_config_json vpn.example.com 13088 panel.vpn.example.com 2020 https sub.vpn.example.com 13090 http > /tmp/f3x-ingress-sub-https.json \
   && python3 -c '
 import json
 d = json.load(open("/tmp/f3x-ingress-sub-https.json"))
 ing = d["config"]["ingress"]
 assert ing[1] == {"hostname": "panel.vpn.example.com", "service": "https://127.0.0.1:2020", "originRequest": {"noTLSVerify": True}}, ing[1]
-assert ing[2] == {"hostname": "sub.vpn.example.com", "service": "https://127.0.0.1:2097", "originRequest": {"noTLSVerify": True}}, ing[2]
-'; then ok "ingress JSON uses https + noTLSVerify for an HTTPS-only sub server"; else bad "ingress JSON uses https + noTLSVerify for an HTTPS-only sub server"; fi
+assert ing[2] == {"hostname": "sub.vpn.example.com", "service": "http://127.0.0.1:13090"}, ing[2]
+'; then ok "ingress JSON uses https + noTLSVerify for an HTTPS-only panel, plain http for the rewrite service"; else bad "ingress JSON uses https + noTLSVerify for an HTTPS-only panel, plain http for the rewrite service"; fi
 # 29e. cf_setup_all with a sub hostname: the ingress PUT carries all
-# three hostnames and the sub DNS record is created (stub).
+# three hostnames, the sub rule points at the rewrite port (never the
+# sub server port), and the sub DNS record is created (stub).
 rm -f /tmp/f3x-cf-requests.log
 python3 /tmp/f3x-cf-stub.py >/dev/null 2>&1 &
 CF_STUB_PID=$!
@@ -1288,101 +1285,24 @@ sleep 1
 export CF_API_BASE="http://127.0.0.1:18096/client/v4" CF_API_TOKEN="test-token"
 D=/tmp/f3x-cf-sub; rm -rf "$D"; mkdir -p "$D"
 unset TUNNEL_ID
-export TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053 SUB_PORT=2097 PANEL_SCHEME=http SUB_SCHEME=http
+export TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053 SUB_PORT=2097 SUB_REWRITE_PORT=13090 PANEL_SCHEME=http SUB_SCHEME=http
 if cf_setup_all >/dev/null 2>&1; then ok "cf_setup_all completes with a sub hostname"; else bad "cf_setup_all completes with a sub hostname"; fi
 if grep -q '"hostname": "sub.vpn.example.com"' /tmp/f3x-cf-requests.log \
   && grep -q '"name": "sub.vpn.example.com"' /tmp/f3x-cf-requests.log \
-  && grep -q '"service": "http://127.0.0.1:2097"' /tmp/f3x-cf-requests.log; then
-  ok "ingress PUT + DNS carry the sub hostname"
+  && grep -q '"service": "http://127.0.0.1:13090"' /tmp/f3x-cf-requests.log \
+  && ! grep -q '"service": "http://127.0.0.1:2097"' /tmp/f3x-cf-requests.log; then
+  ok "ingress PUT + DNS carry the sub hostname to the rewrite port, not the sub server"
 else
-  bad "ingress PUT + DNS carry the sub hostname"
-fi
-# 29f. The Worker API against the stub: subdomain read, script upload,
-# workers.dev route enable.
-[ "$(cf_workers_subdomain acc-1)" = "testsub" ] && ok "cf_workers_subdomain reads the account subdomain" || bad "cf_workers_subdomain reads the account subdomain (got [$(cf_workers_subdomain acc-1)])"
-printf '// test worker\n' > /tmp/f3x-test-worker.js
-if cf_deploy_worker acc-1 filter3xui-sub /tmp/f3x-test-worker.js; then ok "cf_deploy_worker uploads the script"; else bad "cf_deploy_worker uploads the script"; fi
-if grep -q 'PUT /client/v4/accounts/acc-1/workers/scripts/filter3xui-sub auth=\[Bearer test-token\]' /tmp/f3x-cf-requests.log; then
-  ok "worker upload went to the scripts endpoint with the Bearer token"
-else
-  bad "worker upload went to the scripts endpoint with the Bearer token"
-fi
-if cf_enable_worker_subdomain acc-1 filter3xui-sub; then ok "cf_enable_worker_subdomain enables the workers.dev route"; else bad "cf_enable_worker_subdomain enables the workers.dev route"; fi
-kill $CF_STUB_PID 2>/dev/null; wait $CF_STUB_PID 2>/dev/null
-unset CF_API_BASE CF_API_TOKEN TUNNEL_ID
-# 29g. render_worker_script fills every placeholder, nothing left.
-export TUNNEL_HOST=vpn.example.com SUB_HOST=sub.vpn.example.com SUB_PATH=AbCdEfGhIjKlMnOp XHTTP_PATH=11111111-2222-3333-4444-555555555555-vx XHTTP_MODE=packet-up
-if render_worker_script worker.js /tmp/f3x-worker-rendered2.mjs && ! grep -q '__F3X_' /tmp/f3x-worker-rendered2.mjs \
-  && grep -q 'vpn.example.com' /tmp/f3x-worker-rendered2.mjs \
-  && grep -q 'AbCdEfGhIjKlMnOp' /tmp/f3x-worker-rendered2.mjs; then
-  ok "render_worker_script fills all placeholders"
-else
-  bad "render_worker_script fills all placeholders"
-fi
-# worker_template_path finds the template next to install.sh (the
-# tarball path) and falls back to the saved copy in the state dir.
-TEMPLATE_FOUND=$(bash -c 'source /tmp/filter3xui-funcs.sh; worker_template_path' "$PWD/install.sh" 2>/dev/null)
-[ "$TEMPLATE_FOUND" = "$PWD/worker.js" ] && ok "worker_template_path finds the template next to install.sh" || bad "worker_template_path finds the template next to install.sh (got [$TEMPLATE_FOUND])"
-# 29h. deploy_subscription_worker end to end against the stub: a fake
-# panel DB (subPath + inbound with two clients), the stub CF API.
-rm -f /tmp/f3x-cf-requests.log
-python3 /tmp/f3x-cf-stub.py >/dev/null 2>&1 &
-CF_STUB_PID=$!
-sleep 1
-export CF_API_BASE="http://127.0.0.1:18096/client/v4" CF_API_TOKEN="test-token"
-export XUI_DB=/tmp/f3x-deploy.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053 SUB_PORT=2097 PANEL_SCHEME=http SUB_SCHEME=http CF_ACCOUNT_ID=acc-1 CF_MODE=api
-rm -f "$XUI_DB"
-python3 - <<'PYEOF'
-import json, sqlite3
-db = sqlite3.connect("/tmp/f3x-deploy.db")
-db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
-db.execute("INSERT INTO settings VALUES(?,?)", ("subPath", "AbCdEfGhIjKlMnOp"))
-db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT, settings TEXT, stream_settings TEXT)")
-settings = {"decryption": "none", "clients": [
-    {"id": "11111111-2222-3333-4444-555555555555", "email": "main", "enable": True, "subId": "AAAAAAAAAAAAAAAA"},
-    {"id": "22222222-3333-4444-5555-666666666666", "email": "alice", "enable": True, "subId": "BBBBBBBBBBBBBBBB"},
-]}
-stream = {"network": "xhttp", "security": "none",
-          "xhttpSettings": {"path": "11111111-2222-3333-4444-555555555555-vx", "host": "", "mode": "packet-up"}}
-db.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
-           (9, 13088, "vless", json.dumps(settings), json.dumps(stream)))
-db.commit()
-PYEOF
-D=/tmp/f3x-deploy; rm -rf "$D"; mkdir -p "$D"
-STATE="$D/state.env"
-cp worker.js "$D/worker-template.js"
-export INBOUND_ID=9 XHTTP_MODE=packet-up VLESS_ENC=none WORKER_URL="" WORKER_NAME="" WORKER_SUBDOMAIN=""
-if deploy_subscription_worker >/tmp/f3x-deploy.out 2>&1; then
-  ok "deploy_subscription_worker deploys against the stub"
-else
-  bad "deploy_subscription_worker deploys against the stub (got [$(cat /tmp/f3x-deploy.out)])"
-fi
-if [ "${WORKER_URL:-}" = "https://filter3xui-sub.testsub.workers.dev" ]; then
-  ok "deploy sets WORKER_URL to the workers.dev address"
-else
-  bad "deploy sets WORKER_URL to the workers.dev address (got [${WORKER_URL:-}])"
-fi
-if grep -qx 'WORKER_URL=https://filter3xui-sub.testsub.workers.dev' "$D/state.env" \
-  && grep -qx 'SUB_PATH=AbCdEfGhIjKlMnOp' "$D/state.env" \
-  && grep -qx 'SUB_HOST=sub.vpn.example.com' "$D/state.env"; then
-  ok "deploy persists WORKER_URL + SUB_PATH + SUB_HOST in state"
-else
-  bad "deploy persists WORKER_URL + SUB_PATH + SUB_HOST in state"
-fi
-if [ -f "$D/worker.js" ] && ! grep -q '__F3X_' "$D/worker.js"; then
-  ok "deploy writes the rendered worker.js to the state dir"
-else
-  bad "deploy writes the rendered worker.js to the state dir"
+  bad "ingress PUT + DNS carry the sub hostname to the rewrite port, not the sub server"
 fi
 kill $CF_STUB_PID 2>/dev/null; wait $CF_STUB_PID 2>/dev/null
 unset CF_API_BASE CF_API_TOKEN TUNNEL_ID
-# 29i. `clients` prints a subscription URL per user (same DB as 28,
-# rebuilt here so the test stands alone).
+# 29i. `clients` prints a subscription URL per user on the user's OWN
+# domain (same DB as 28, rebuilt here so the test stands alone).
 export STATE=/tmp/f3x-no-state-29.env
 rm -f "$STATE"
-export XUI_DB=/tmp/f3x-clients29.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com
+export XUI_DB=/tmp/f3x-clients29.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com SUB_PATH=AbCdEfGhIjKlMnOp
 export INBOUND_ID=9 XHTTP_PORT=13088 XHTTP_MODE=packet-up VLESS_ENC=none
-export WORKER_URL="https://filter3xui-sub.testsub.workers.dev"
 rm -f "$XUI_DB"
 python3 - <<'PYEOF'
 import json, sqlite3
@@ -1400,12 +1320,12 @@ db.commit()
 PYEOF
 OUT=$(cmd_clients 2>&1)
 case "$OUT" in
-  *'https://filter3xui-sub.testsub.workers.dev/sub/AAAAAAAAAAAAAAAA'*)
-    ok "clients prints the main client's subscription URL" ;;
-  *) bad "clients prints the main client's subscription URL (got [$OUT])" ;;
+  *'https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/AAAAAAAAAAAAAAAA'*)
+    ok "clients prints the main client's subscription URL on the own domain" ;;
+  *) bad "clients prints the main client's subscription URL on the own domain (got [$OUT])" ;;
 esac
 case "$OUT" in
-  *'https://filter3xui-sub.testsub.workers.dev/sub/BBBBBBBBBBBBBBBB'*)
+  *'https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/BBBBBBBBBBBBBBBB'*)
     ok "clients prints the second client's own subscription URL" ;;
   *) bad "clients prints the second client's own subscription URL (got [$OUT])" ;;
 esac
@@ -1414,35 +1334,169 @@ case "$OUT" in
   *'alice:'*'AAAAAAAAAAAAAAAA'*) bad "alice must not get main's subId" ;;
   *) ok "each client keeps its own subId" ;;
 esac
+# No workers.dev anywhere in the clients output.
+case "$OUT" in
+  *'workers.dev'*) bad "clients output must not contain a workers.dev address" ;;
+  *) ok "clients output has no workers.dev address" ;;
+esac
 # db_xhttp_clients now carries the subId as the fifth column.
 LINE=$(db_xhttp_clients | grep '^22222222-3333-4444-5555-666666666666')
 [ "$LINE" = "$(printf '22222222-3333-4444-5555-666666666666\talice\t11111111-2222-3333-4444-555555555555-vx\tpacket-up\tBBBBBBBBBBBBBBBB')" ] \
   && ok "db_xhttp_clients prints uuid, email, path, mode, subId" \
   || bad "db_xhttp_clients prints uuid, email, path, mode, subId (got [$LINE])"
-unset STATE XUI_DB TUNNEL_HOST PANEL_HOST INBOUND_ID XHTTP_PORT XHTTP_MODE VLESS_ENC WORKER_URL
+unset STATE XUI_DB TUNNEL_HOST PANEL_HOST SUB_HOST SUB_PATH INBOUND_ID XHTTP_PORT XHTTP_MODE VLESS_ENC
 rm -f /tmp/f3x-clients29.db /tmp/f3x-no-state-29.env /tmp/f3x-deploy.db
-# 29j. The prefilled token link carries the Workers permissions the
-# Worker deploy needs (workers_scripts edit + account_settings read).
-if grep -q 'workers_scripts' install.sh && grep -q 'account_settings' install.sh; then
-  ok "prefilled token link includes Workers Scripts + Account Settings"
+# 30. v0.4.0: the local subscription rewrite service (no Worker).
+# 30a. The rewrite service's own Python tests pass (pure rewrite
+# functions + end-to-end against a stub panel sub server).
+if python3 tests/test_sub_rewrite.py > /tmp/f3x-subrewrite-test.out 2>&1; then
+  SUB_CHECKS=$(grep -c '^ok - ' /tmp/f3x-subrewrite-test.out)
+  ok "sub_rewrite.py tests pass ($SUB_CHECKS checks)"
 else
-  bad "prefilled token link must include Workers Scripts + Account Settings"
+  bad "sub_rewrite.py tests pass (got [$(cat /tmp/f3x-subrewrite-test.out)])"
 fi
-# 29k. The Worker JS itself, rendered by the installer's own function
-# and run in node (skipped when node is not installed).
-if command -v node >/dev/null 2>&1; then
-  export TUNNEL_HOST=vpn.example.com SUB_HOST=sub.vpn.example.com SUB_PATH=AbCdEfGhIjKlMnOp XHTTP_PATH=11111111-2222-3333-4444-555555555555-vx XHTTP_MODE=packet-up
-  render_worker_script worker.js /tmp/f3x-worker-test.mjs
-  if node tests/test_worker.mjs /tmp/f3x-worker-test.mjs > /tmp/f3x-worker-test.out 2>&1; then
-    WORKER_TESTS=$(grep -c '^ok - ' /tmp/f3x-worker-test.out)
-    ok "worker JS tests pass in node ($WORKER_TESTS checks)"
-  else
-    bad "worker JS tests pass in node (got [$(cat /tmp/f3x-worker-test.out)])"
-  fi
-  unset TUNNEL_HOST SUB_HOST SUB_PATH XHTTP_PATH XHTTP_MODE
+# 30b. sub_url_for prints the own-domain sub URL (no workers.dev), and
+# it does so even with a v0.3.0 state that still holds a Worker URL —
+# the migration: the output is own-domain either way.
+export SUB_HOST=sub.vpn.example.com SUB_PATH=AbCdEfGhIjKlMnOp WORKER_URL="https://filter3xui-sub.testsub.workers.dev"
+[ "$(sub_url_for AAAAAAAAAAAAAAAA)" = "https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/AAAAAAAAAAAAAAAA" ] \
+  && ok "sub_url_for prints the own-domain sub URL" \
+  || bad "sub_url_for prints the own-domain sub URL (got [$(sub_url_for AAAAAAAAAAAAAAAA)])"
+case "$(sub_url_for AAAAAAAAAAAAAAAA)" in *'workers.dev'*) bad "sub_url_for must not contain workers.dev" ;; *) ok "sub_url_for has no workers.dev" ;; esac
+[ -z "$(sub_url_for '')" ] && ok "sub_url_for prints nothing without a subId" || bad "sub_url_for prints nothing without a subId"
+unset SUB_HOST SUB_PATH WORKER_URL
+# 30c. The prefilled token link carries exactly THREE permission groups
+# (zone read, dns edit, argotunnel edit) — no Workers permissions.
+LINK=$(grep -o 'https://dash.cloudflare.com/profile/api-tokens[^"]*' install.sh | head -1)
+if python3 - "$LINK" <<'PYEOF'
+import json, sys, urllib.parse
+url = sys.argv[1]
+q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+groups = json.loads(q["permissionGroupKeys"][0])
+keys = sorted((g["key"], g["type"]) for g in groups)
+assert keys == [("argotunnel", "edit"), ("dns", "edit"), ("zone", "read")], keys
+print("three permissions")
+PYEOF
+then ok "prefilled token link has exactly three permissions (no Workers)"; else bad "prefilled token link must have exactly three permissions (no Workers)"; fi
+# 30d. No Worker is deployed anywhere in install.sh: no deploy call, no
+# Worker URL being SET to a real value (the migration clearing
+# WORKER_URL="" is intentional), no workers.dev string at all.
+if grep -q 'cf_deploy_worker\|deploy_subscription_worker\|WORKER_URL=[^"]\|workers\.dev' install.sh; then
+  bad "install.sh must not deploy a Worker or mention workers.dev"
 else
-  ok "worker JS tests skipped (node not installed)"
+  ok "install.sh deploys no Worker and mentions no workers.dev"
 fi
+# wait_port <port> — wait until something accepts TCP on
+# localhost:<port> (up to ~10s). The background services below need a
+# moment to start; a fixed sleep is flaky under load.
+wait_port() {
+  local i
+  for i in $(seq 1 50); do
+    (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && { exec 3<&- 3>&-; return 0; }
+    sleep 0.2
+  done
+  return 1
+}
+# 30e. port_held_by_sub_service: a plain HTTP server (no /health) does
+# not hold the port, a dead port does not, and a real rewrite service
+# answering /health does.
+python3 -m http.server 18099 --bind 127.0.0.1 >/dev/null 2>&1 &
+HTTP_PID=$!
+wait_port 18099
+if port_held_by_sub_service 18099; then bad "port_held_by_sub_service must not claim a plain HTTP server"; else ok "port_held_by_sub_service does not claim a plain HTTP server"; fi
+kill $HTTP_PID 2>/dev/null; wait $HTTP_PID 2>/dev/null
+if port_held_by_sub_service 18098; then bad "port_held_by_sub_service must not claim a dead port"; else ok "port_held_by_sub_service does not claim a dead port"; fi
+F3X_TUNNEL_HOST=vpn.example.com F3X_XUI_DB=/tmp/f3x-no-db.db python3 sub_rewrite.py 18097 >/dev/null 2>&1 &
+SUB_PID=$!
+wait_port 18097
+if port_held_by_sub_service 18097; then ok "port_held_by_sub_service claims a service answering /health"; else bad "port_held_by_sub_service must claim a service answering /health"; fi
+kill $SUB_PID 2>/dev/null; wait $SUB_PID 2>/dev/null
+# 30f. Migration at the state level: save_state drops the v0.3.0
+# WORKER_* vars, so a re-run's state has no Worker left in it.
+D=/tmp/f3x-migrate; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+printf 'WORKER_NAME=filter3xui-sub\nWORKER_URL=https://filter3xui-sub.testsub.workers.dev\nTUNNEL_HOST=vpn.example.com\n' > "$STATE"
+load_state
+[ -n "${WORKER_URL:-}" ] && ok "migration setup: a v0.3.0 state loads a Worker URL" || bad "migration setup: a v0.3.0 state loads a Worker URL"
+save_state
+if grep -q 'WORKER' "$STATE"; then bad "save_state must drop the v0.3.0 WORKER vars"; else ok "save_state drops the v0.3.0 WORKER vars"; fi
+[ "$(grep -c 'TUNNEL_HOST=vpn.example.com' "$STATE")" = "1" ] && ok "save_state keeps the other state" || bad "save_state keeps the other state"
+unset STATE
+# 30g. deploy_sub_service end to end: a fake panel DB (subPath +
+# inbound with two clients), the systemd calls stubbed, and the
+# service started manually so the /health check passes.
+export XUI_DB=/tmp/f3x-deploy-sub.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com SUB_HOST=sub.vpn.example.com TUNNEL_NAME=filter3xui XHTTP_PORT=13088 PANEL_PORT=2053 SUB_PORT=2097 SUB_REWRITE_PORT=18095 PANEL_SCHEME=http SUB_SCHEME=http
+rm -f "$XUI_DB"
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-deploy-sub.db")
+db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)")
+db.execute("INSERT INTO settings VALUES(?,?)", ("subPath", "AbCdEfGhIjKlMnOp"))
+db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT, settings TEXT, stream_settings TEXT)")
+settings = {"decryption": "none", "clients": [
+    {"id": "11111111-2222-3333-4444-555555555555", "email": "main", "enable": True, "subId": "AAAAAAAAAAAAAAAA"},
+    {"id": "22222222-3333-4444-5555-666666666666", "email": "alice", "enable": True, "subId": "BBBBBBBBBBBBBBBB"},
+]}
+stream = {"network": "xhttp", "security": "none",
+          "xhttpSettings": {"path": "11111111-2222-3333-4444-555555555555-vx", "host": "", "mode": "packet-up"}}
+db.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
+           (9, 13088, "vless", json.dumps(settings), json.dumps(stream)))
+db.commit()
+PYEOF
+D=/tmp/f3x-deploy-sub; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+SUB_UNIT=/tmp/f3x-sub-test.service
+rm -f "$SUB_UNIT" /tmp/f3x-systemctl.log
+cp sub_rewrite.py "$D/sub-rewrite-template.py"
+export INBOUND_ID=9 XHTTP_MODE=packet-up VLESS_ENC=none
+# Stub systemd: record the calls, pretend they succeed. The service
+# itself is started manually below so the /health check passes.
+systemctl() { echo "systemctl $*" >> /tmp/f3x-systemctl.log; return 0; }
+F3X_TUNNEL_HOST=vpn.example.com F3X_XUI_DB="$XUI_DB" F3X_INBOUND_ID=9 F3X_XHTTP_PORT=13088 F3X_SUB_HOST=sub.vpn.example.com F3X_SUB_SCHEME=http python3 sub_rewrite.py 18095 >/dev/null 2>&1 &
+SUB_PID=$!
+wait_port 18095
+if deploy_sub_service >/tmp/f3x-deploy-sub.out 2>&1; then
+  ok "deploy_sub_service deploys against the stub"
+else
+  bad "deploy_sub_service deploys against the stub (got [$(cat /tmp/f3x-deploy-sub.out)])"
+fi
+if [ -f "$D/sub_rewrite.py" ] && ! grep -q '__F3X_' "$D/sub_rewrite.py" 2>/dev/null; then
+  ok "deploy installs sub_rewrite.py in the state dir"
+else
+  bad "deploy installs sub_rewrite.py in the state dir"
+fi
+if [ -f "$SUB_UNIT" ] \
+  && grep -q 'Environment=F3X_TUNNEL_HOST=vpn.example.com' "$SUB_UNIT" \
+  && grep -q 'Environment=F3X_SUB_SCHEME=http' "$SUB_UNIT" \
+  && grep -q "ExecStart=/usr/bin/python3 $D/sub_rewrite.py 18095" "$SUB_UNIT" \
+  && grep -q 'Restart=always' "$SUB_UNIT"; then
+  ok "deploy writes the filter3xui-sub.service unit with the right env + ExecStart"
+else
+  bad "deploy writes the filter3xui-sub.service unit with the right env + ExecStart"
+fi
+if grep -q 'systemctl daemon-reload' /tmp/f3x-systemctl.log \
+  && grep -q 'systemctl enable filter3xui-sub.service' /tmp/f3x-systemctl.log \
+  && grep -q 'systemctl restart filter3xui-sub.service' /tmp/f3x-systemctl.log; then
+  ok "deploy reloads systemd, enables and restarts the sub service"
+else
+  bad "deploy reloads systemd, enables and restarts the sub service"
+fi
+if grep -qx 'SUB_PATH=AbCdEfGhIjKlMnOp' "$D/state.env" \
+  && grep -qx 'SUB_REWRITE_PORT=18095' "$D/state.env" \
+  && grep -qx 'SUB_HOST=sub.vpn.example.com' "$D/state.env" \
+  && ! grep -q 'WORKER' "$D/state.env"; then
+  ok "deploy persists SUB_PATH + SUB_REWRITE_PORT + SUB_HOST, no WORKER vars"
+else
+  bad "deploy persists SUB_PATH + SUB_REWRITE_PORT + SUB_HOST, no WORKER vars"
+fi
+kill $SUB_PID 2>/dev/null; wait $SUB_PID 2>/dev/null
+unset -f systemctl
+unset XUI_DB TUNNEL_HOST PANEL_HOST SUB_HOST TUNNEL_NAME XHTTP_PORT PANEL_PORT SUB_PORT SUB_REWRITE_PORT PANEL_SCHEME SUB_SCHEME INBOUND_ID XHTTP_MODE VLESS_ENC STATE SUB_UNIT
+rm -f /tmp/f3x-deploy-sub.db /tmp/f3x-sub-test.service
+# 30h. sub_rewrite_template_path finds the template next to install.sh
+# (the tarball path) and falls back to the saved copy in the state dir.
+TEMPLATE_FOUND=$(bash -c 'source /tmp/filter3xui-funcs.sh; sub_rewrite_template_path' "$PWD/install.sh" 2>/dev/null)
+[ "$TEMPLATE_FOUND" = "$PWD/sub_rewrite.py" ] && ok "sub_rewrite_template_path finds the template next to install.sh" || bad "sub_rewrite_template_path finds the template next to install.sh (got [$TEMPLATE_FOUND])"
 
 echo
 echo "$PASS passed, $FAIL failed"
