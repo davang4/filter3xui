@@ -51,7 +51,12 @@ cd filter3xui-main && sudo bash install.sh install
    مثلاً `vpn.example.com`).
 ۳. **نام تانل** (پیش‌فرض `filter3xui`؛ با Enter همان می‌ماند).
 ۴. **دامنه پنل** (پیش‌فرض `panel.<دامنه XHTTP>`، مثلاً
-   `panel.vpn.example.com`).
+   `panel.vpn.example.com`). توجه: اگر دامنه XHTTP خودش ساب‌دامین
+   باشد (مثلاً `x3.example.com`)، پیش‌فرض `panel.x3.example.com`
+   سه‌سطحی می‌شود — وایلدکارت رایگان Universal SSL کلادفلر آن را
+   پوشش نمی‌دهد، پس آدرس پنل در مرورگر با خطای
+   ERR_SSL_VERSION_OR_CIPHER_MISMATCH باز نمی‌شود. نصب‌کننده هشدار
+   می‌دهد و نام هم‌خانواده (`x3panel.example.com`) را پیشنهاد می‌کند.
 ۵. **پورت پنل** (پیش‌فرض ۲۰۵۳) و **پورت XHTTP** (پیش‌فرض: اولین پورت
    آزاد بین ۱۳۰۸۸ تا ۱۳۰۹۹). اگر 3x-ui از قبل روی سرور هست، نصب‌کننده
    اول پورت واقعی پنل را نشان می‌دهد و همان را نگه می‌دارد — نصب‌کننده
@@ -125,7 +130,19 @@ cd filter3xui-main && sudo bash install.sh install
 
 - وارد پنل شو (آدرس را با `sudo filter3xui show` ببین).
 - Inbounds ← روی اینباند ← دکمه + ← یک کلاینت بساز.
-- لینک را کپی کن. لینک چیزی شبیه این است:
+- **لینک را از خود پنل کپی نکن — کار نمی‌کند.** پنل لینک را برای
+  اتصال مستقیم می‌سازد: هاست پنل، پورت خام اینباند (13088 که فقط روی
+  خود سرور باز است)، و بدون TLS. هیچ تنظیم پنلی هم این را درست
+  نمی‌کند. به‌جای آن دستور زیر را بزن:
+
+```bash
+sudo filter3xui clients
+```
+
+برای هر کلاینت اینباند، یک لینک سالم تانل چاپ می‌کند (هاست تانل،
+پورت 443، `security=tls` با sni/host/fp، و مسیر xhttp مشترک
+اینباند). کلاینتی که بعدا در پنل ساخته شود، در اجرای بعدی دیده
+می‌شود. نمونه لینک سالم:
 
 ```
 vless://UUID@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=UUID-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main
@@ -181,6 +198,8 @@ sudo filter3xui install       نصب کامل (توکن + دامنه‌ها + ت
 sudo filter3xui tunnel-setup  ذخیره توکن اجرای تانل از داشبورد و روشن کردن تانل
 sudo filter3xui status        سلامت: پنل، اینباند XHTTP، تانل
 sudo filter3xui show          آدرس پنل + ورود، پورت‌ها، لینک کلاینت
+sudo filter3xui clients       لینک‌های سالم تانل، یکی برای هر کلاینت اینباند XHTTP
+                              (لینک‌های خود پنل پشت تانل کار نمی‌کنند)
 sudo filter3xui backup        بکاپ دیتابیس + وضعیت روی سرور
 sudo filter3xui restore       بازگردانی (بکاپ‌های روی سرور را شماره‌ای نشان می‌دهد)
 sudo filter3xui update-3xui  آپدیت 3x-ui (اگر آخرین نسخه است می‌گوید و می‌ایستد؛

@@ -51,7 +51,12 @@ order:
    e.g. `vpn.example.com`).
 3. **Tunnel name** (default `filter3xui`; pressing Enter keeps it).
 4. **Panel hostname** (default `panel.<xhttp-hostname>`, e.g.
-   `panel.vpn.example.com`).
+   `panel.vpn.example.com`). Note: if the XHTTP hostname is itself a
+   subdomain (e.g. `x3.example.com`), the default
+   `panel.x3.example.com` is a THIRD-level name — Cloudflare's free
+   Universal SSL wildcard does NOT cover it, so the panel URL fails in
+   the browser with ERR_SSL_VERSION_OR_CIPHER_MISMATCH. The installer
+   warns and suggests the sibling name (`x3panel.example.com`).
 5. **Panel port** (default 2053) and **XHTTP port** (default: first
    free port in 13088–13099). If a 3x-ui is already on the server, the
    installer shows its real panel port first and keeps it — the
@@ -124,9 +129,24 @@ from the DB, generates a fresh password and writes the file.
 ## Clients
 
 The installer creates the `filter3xui-xhttp` inbound. Add clients in the
-panel (Inbounds → +). Client apps: **v2rayNG or Hiddify**. XHTTP does NOT
-work in SFA/sing-box. The 3x-ui subscription serves Xray JSON, not
-sing-box JSON.
+panel (Inbounds → +). **Do NOT copy the link from the panel UI — it does
+not work behind a tunnel.** The panel builds links for a direct
+connection: its own access hostname, the inbound's raw port (13088,
+localhost-only), and no TLS at all (security is empty, because TLS ends
+at the Cloudflare edge, not at Xray). No panel setting fixes this — the
+generated link's port is always `inbound.Port` and its security always
+comes from the inbound's stream settings (3x-ui v3.12 source). Instead,
+run:
+
+```bash
+sudo filter3xui clients
+```
+
+It prints one working tunnel link per client (tunnel hostname :443,
+`security=tls`, sni/host/fp, the inbound's shared xhttp path). A client
+added in the panel appears on the next run. Client apps: **v2rayNG or
+Hiddify**. XHTTP does NOT work in SFA/sing-box. The 3x-ui subscription
+serves Xray JSON, not sing-box JSON.
 
 ## Three XHTTP facts that matter
 
@@ -167,6 +187,8 @@ sudo filter3xui install       the full journey (token + hostnames + tunnel + pan
 sudo filter3xui tunnel-setup  save a dashboard tunnel run token and start the tunnel
 sudo filter3xui status        health: panel, XHTTP inbound, tunnel
 sudo filter3xui show          panel URL + login, ports, tunnel hostname, client link
+sudo filter3xui clients       working tunnel links, one per client of the XHTTP inbound
+                              (the panel's own links do not work behind a tunnel)
 sudo filter3xui backup        back up the 3x-ui DB + state on the server
 sudo filter3xui restore       restore (lists on-server backups by number)
 sudo filter3xui update-3xui  update 3x-ui (stops when already latest;

@@ -1124,6 +1124,94 @@ if wait_tunnel_registered 3; then ok "wait_tunnel_registered polls until a slow 
 unset -f systemctl journalctl
 rm -f /tmp/f3x-journal-calls
 
+# 28. v0.2.6: the `clients` command prints WORKING tunnel links, and the
+# panel hostname depth warning (the live 2026-12-06 findings).
+# A stub panel DB: inbound 9 on :13088, two clients. The inbound's xhttp
+# path is the MAIN client's UUID + "-vx" — every client shares it.
+export STATE=/tmp/f3x-no-state-28.env
+rm -f "$STATE"
+export XUI_DB=/tmp/f3x-clients.db TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com
+export INBOUND_ID=9 XHTTP_PORT=13088 XHTTP_MODE=packet-up VLESS_ENC=none
+rm -f "$XUI_DB"
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-clients.db")
+db.execute("CREATE TABLE inbounds(id INTEGER PRIMARY KEY, port INTEGER, protocol TEXT, settings TEXT, stream_settings TEXT)")
+settings = {"decryption": "none", "clients": [
+    {"id": "11111111-2222-3333-4444-555555555555", "email": "main", "enable": True, "subId": "AAAAAAAAAAAAAAAA"},
+    {"id": "22222222-3333-4444-5555-666666666666", "email": "alice", "enable": True, "subId": "BBBBBBBBBBBBBBBB"},
+]}
+stream = {"network": "xhttp", "security": "none",
+          "xhttpSettings": {"path": "11111111-2222-3333-4444-555555555555-vx", "host": "", "mode": "packet-up"}}
+db.execute("INSERT INTO inbounds VALUES(?,?,?,?,?)",
+           (9, 13088, "vless", json.dumps(settings), json.dumps(stream)))
+db.commit()
+PYEOF
+OUT=$(cmd_clients 2>&1)
+# Both clients get a link on the TUNNEL host :443 with security=tls.
+case "$OUT" in
+  *'vless://11111111-2222-3333-4444-555555555555@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=11111111-2222-3333-4444-555555555555-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#main'*)
+    ok "clients prints the main client's working tunnel link" ;;
+  *) bad "clients prints the main client's working tunnel link (got [$OUT])" ;;
+esac
+# The second client uses the SHARED inbound path (the main UUID's -vx),
+# NOT its own UUID as the path — that is the panel's own mistake.
+case "$OUT" in
+  *'vless://22222222-3333-4444-5555-666666666666@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=11111111-2222-3333-4444-555555555555-vx&security=tls&sni=vpn.example.com&mode=packet-up&fp=chrome#alice'*)
+    ok "clients gives a second client the shared inbound path" ;;
+  *) bad "clients gives a second client the shared inbound path (got [$OUT])" ;;
+esac
+# None of the panel link's three faults may appear: raw port, panel
+# hostname, empty security, or the xmux `extra` blob.
+case "$OUT" in
+  *':13088'*|*'panel.vpn.example.com'*|*'security=&'*|*'security=none'*|*'extra='*)
+    bad "clients output must not carry the panel link's faults (got [$OUT])" ;;
+  *) ok "clients output has no raw port, panel host, empty security, or extra blob" ;;
+esac
+# 28b. A client added to the DB after install appears on the next run.
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-clients.db")
+s = json.loads(db.execute("SELECT settings FROM inbounds WHERE id=9").fetchone()[0])
+s["clients"].append({"id": "33333333-4444-5555-6666-777777777777", "email": "bob", "enable": True, "subId": "CCCCCCCCCCCCCCCC"})
+db.execute("UPDATE inbounds SET settings=? WHERE id=9", (json.dumps(s),))
+db.commit()
+PYEOF
+OUT=$(cmd_clients 2>&1)
+case "$OUT" in *'vless://33333333-4444-5555-6666-777777777777@vpn.example.com:443?'*'#bob'*) ok "a client added later appears in clients" ;; *) bad "a client added later appears in clients (got [$OUT])" ;; esac
+# 28c. A disabled client is skipped.
+python3 - <<'PYEOF'
+import json, sqlite3
+db = sqlite3.connect("/tmp/f3x-clients.db")
+s = json.loads(db.execute("SELECT settings FROM inbounds WHERE id=9").fetchone()[0])
+for c in s["clients"]:
+    if c["email"] == "alice":
+        c["enable"] = False
+db.execute("UPDATE inbounds SET settings=? WHERE id=9", (json.dumps(s),))
+db.commit()
+PYEOF
+OUT=$(cmd_clients 2>&1)
+case "$OUT" in *'#alice'*) bad "a disabled client must be skipped by clients" ;; *) ok "a disabled client is skipped by clients" ;; esac
+case "$OUT" in *'#main'*'#bob'*) ok "enabled clients still listed after one is disabled" ;; *) bad "enabled clients still listed after one is disabled (got [$OUT])" ;; esac
+# 28d. Missing DB / missing inbound: clients fails with a clear warning.
+export XUI_DB=/tmp/f3x-no-such-db.db
+rm -f "$XUI_DB"
+if cmd_clients >/dev/null 2>&1; then bad "clients must fail when the panel DB is missing"; else ok "clients fails when the panel DB is missing"; fi
+export XUI_DB=/tmp/f3x-clients.db
+# 28e. Third-level panel hostname warning: panel.<tunnel-host> warns and
+# suggests the sibling name; a second-level panel hostname does not.
+OUT=$(warn_panel_host_depth "panel.x3.example.com" "x3.example.com" 2>&1)
+case "$OUT" in *'ERR_SSL_VERSION_OR_CIPHER_MISMATCH'*'x3panel.example.com'*) ok "third-level panel hostname warns and suggests the sibling name" ;; *) bad "third-level panel hostname warns and suggests the sibling name (got [$OUT])" ;; esac
+OUT=$(warn_panel_host_depth "x3panel.example.com" "x3.example.com" 2>&1)
+[ -z "$OUT" ] && ok "second-level panel hostname does not warn" || bad "second-level panel hostname does not warn (got [$OUT])"
+OUT=$(warn_panel_host_depth "panel.example.com" "x3.example.com" 2>&1)
+[ -z "$OUT" ] && ok "panel hostname on another parent does not warn" || bad "panel hostname on another parent does not warn (got [$OUT])"
+# 28f. client_link_for honours an explicit inbound path (XHTTP_PATH).
+OUT=$(XHTTP_PATH="11111111-2222-3333-4444-555555555555-vx" client_link_for "22222222-3333-4444-5555-666666666666" "alice")
+case "$OUT" in *'22222222-3333-4444-5555-666666666666@vpn.example.com:443'*'path=11111111-2222-3333-4444-555555555555-vx'*'#alice'*) ok "client_link_for uses the inbound path, not the client UUID" ;; *) bad "client_link_for uses the inbound path, not the client UUID (got [$OUT])" ;; esac
+unset STATE XUI_DB TUNNEL_HOST PANEL_HOST INBOUND_ID XHTTP_PORT XHTTP_MODE VLESS_ENC
+rm -f /tmp/f3x-clients.db /tmp/f3x-no-state-28.env
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

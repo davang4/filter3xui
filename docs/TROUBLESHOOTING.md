@@ -148,6 +148,49 @@ the ingress rules above.
 4. Check `sudo filter3xui show` prints `mode=packet-up` in the link.
 5. Do NOT test with SFA — sing-box has no XHTTP, in any version.
 
+## A link copied from the panel UI does not work
+
+Expected — the panel's own links never work behind a tunnel. The
+panel builds links for a DIRECT connection: its access hostname
+(the panel hostname), the inbound's raw port (13088, localhost-only),
+and an empty `security` (no TLS, no SNI, no Host, no fingerprint —
+because TLS ends at the Cloudflare edge, not at Xray). It also uses
+path=<client-uuid>-vx per client, but the xhttp path is an
+inbound-level setting shared by all clients, so that is wrong for
+every client but the main one.
+
+No panel setting fixes this (verified against the 3x-ui v3.12 source):
+the subscription generator always uses `inbound.Port` and takes
+security/sni/fp only from the inbound's streamSettings; a per-inbound
+Share address strategy = Custom, or the subDomain setting, changes
+ONLY the host. Do NOT set webDomain — it installs a strict Host-header
+check on the panel (wrong host → 403). Run this instead:
+
+```bash
+sudo filter3xui clients
+```
+
+It prints one working tunnel link per client of the XHTTP inbound
+(tunnel hostname :443, `security=tls`, sni/host/fp, the inbound's
+shared xhttp path). A client created in the panel UI appears on the
+next run.
+
+## The panel URL fails with ERR_SSL_VERSION_OR_CIPHER_MISMATCH
+
+The panel hostname is a THIRD-level subdomain (e.g.
+`panel.x3.example.com` under `x3.example.com`). Cloudflare's free
+Universal SSL wildcard (`*.example.com`) covers only ONE label below
+the zone apex, so the edge has no valid certificate for a third-level
+name and the browser's TLS handshake fails. A certificate on the panel
+itself (the origin) does NOT fix this — the browser's TLS is with
+Cloudflare's edge. Fix: rename the panel to a SECOND-level hostname
+in the same zone (e.g. `x3panel.example.com`), then update the tunnel
+ingress and the DNS record to the new name. The installer warns about
+this at install time (a warning, not a refusal — a paid Advanced
+Certificate covers deeper names). If the installer was already run
+with the old name, update `PANEL_HOST=` in `~/filter3xui/state.env`
+before re-running, or it recreates the old hostname.
+
 ## App shows "connected" but nothing loads
 
 Same symptom as the quick-tunnel XHTTP test: sessions establish and

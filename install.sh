@@ -12,7 +12,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.2.5"
+FILTER3XUI_VERSION="0.2.6"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -337,6 +337,60 @@ for row in rows:
     print("other\t%s" % row[0])
     raise SystemExit(0)
 raise SystemExit(1)
+PYEOF
+}
+
+db_xhttp_clients() {
+  # db_xhttp_clients — prints one tab-separated line per ENABLED client
+  # of the XHTTP inbound (by INBOUND_ID from state, else by XHTTP_PORT):
+  #   "<uuid><TAB><email><TAB><inbound-path><TAB><mode>"
+  # The path and mode come from the INBOUND's stream_settings, because
+  # every client of one inbound shares the same xhttp path (the inbound
+  # was created with the main client's UUID as its path). Only the
+  # settings/stream_settings columns are read. Returns 1 when the DB,
+  # the inbound, or its client list is missing.
+  [ -f "$XUI_DB" ] || return 1
+  XUI_DB="$XUI_DB" FILTER3XUI_INBOUND_ID="${INBOUND_ID:-}" FILTER3XUI_PORT="${XHTTP_PORT:-}" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3, sys
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    inbound_id = os.environ.get("FILTER3XUI_INBOUND_ID", "")
+    port = os.environ.get("FILTER3XUI_PORT", "")
+    if inbound_id.isdigit():
+        row = db.execute(
+            "SELECT settings, stream_settings FROM inbounds WHERE id=?",
+            (int(inbound_id),)).fetchone()
+    elif port.isdigit():
+        row = db.execute(
+            "SELECT settings, stream_settings FROM inbounds WHERE port=?",
+            (int(port),)).fetchone()
+    else:
+        row = None
+    if not row:
+        raise SystemExit(1)
+    s = json.loads(row[0] or "{}")
+    t = json.loads(row[1] or "{}")
+except SystemExit:
+    raise
+except Exception:
+    raise SystemExit(1)
+xhttp = t.get("xhttpSettings") or {}
+path = xhttp.get("path", "") or ""
+mode = xhttp.get("mode", "") or ""
+clients = s.get("clients") or []
+if not clients:
+    raise SystemExit(1)
+printed = 0
+for c in clients:
+    if not c.get("enable", True):
+        continue
+    uuid = c.get("id", "") or ""
+    email = c.get("email", "") or uuid
+    if not uuid:
+        continue
+    print("%s\t%s\t%s\t%s" % (uuid, email, path, mode))
+    printed += 1
+raise SystemExit(0 if printed else 1)
 PYEOF
 }
 
@@ -1104,6 +1158,8 @@ print_summary() {
   else
     echo " Config:   (not ready — run install first)"
   fi
+  echo " Clients:  the panel's own links do NOT work behind a tunnel;"
+  echo "           run 'sudo filter3xui clients' for one working link per user"
   if [ -n "${PANEL_HOST:-}" ] && ! tunnel_is_up; then
     echo " Tunnel:   not connected — run: sudo filter3xui tunnel-setup"
   fi
@@ -1195,6 +1251,30 @@ cmd_version() {
   fi
 }
 
+warn_panel_host_depth() {
+  # warn_panel_host_depth — warn when the panel hostname is a subdomain
+  # of the tunnel hostname (e.g. panel.x3.example.com under
+  # x3.example.com). Cloudflare's free Universal SSL wildcard covers
+  # only ONE label below the zone apex (*.example.com), so a hostname
+  # two labels below the apex has NO valid edge certificate and the
+  # panel URL cannot work: the browser fails the TLS handshake with
+  # ERR_SSL_VERSION_OR_CIPHER_MISMATCH (proven live 2026-12-06 — the
+  # rename to x3panel.example.com fixed it). A warning, not a refusal:
+  # a paid Advanced Certificate does cover deeper names. Suggests the
+  # sibling name (<first-label>panel.<parent>), which IS covered.
+  local host="$1" tunnel="$2" first rest suggest
+  case "$host" in
+    *."$tunnel")
+      first="${tunnel%%.*}"; rest="${tunnel#*.}"
+      suggest="${first}panel.${rest}"
+      warn "panel hostname $host is a subdomain of the tunnel hostname $tunnel"
+      warn "Cloudflare's free Universal SSL wildcard (*.zone) covers only ONE label below the zone — it does NOT cover $host, so the panel URL will fail in the browser with ERR_SSL_VERSION_OR_CIPHER_MISMATCH."
+      warn "Use a second-level hostname instead, e.g. $suggest (same parent domain, one label below the zone)."
+      ;;
+  esac
+  return 0
+}
+
 cmd_install() {
   need_root || return 1
   load_state
@@ -1240,6 +1320,7 @@ cmd_install() {
     PANEL_HOST=""
     ask_with_default PANEL_HOST "Panel hostname" "panel.$TUNNEL_HOST"
   done
+  warn_panel_host_depth "$PANEL_HOST" "$TUNNEL_HOST"
   info "hostname: $TUNNEL_HOST — panel: $PANEL_HOST — tunnel: $TUNNEL_NAME"
 
   # --- 3. Ports: 3x-ui panel 2053, XHTTP first free 13088+. The
@@ -1484,19 +1565,33 @@ cmd_tunnel_setup() {
   start_tunnel_service
 }
 
-client_link() {
-  # client_link <name> — prints the VLESS share link for the inbound.
-  # Mode comes from state (XHTTP_MODE); installs without it were
-  # stream-one. Plain VLESS carries no encryption param (exactly the
-  # phone-proven link); ML-KEM installs (v0.1.x) keep encryption=<enkey>.
-  local name="${1:-main}" mode="${XHTTP_MODE:-stream-one}"
+client_link_for() {
+  # client_link_for <uuid> <name> — the WORKING tunnel VLESS link for one
+  # client of the XHTTP inbound. The path is the INBOUND's xhttp path
+  # (XHTTP_PATH when set, else <uuid>-vx): every client of one inbound
+  # shares the same path — the inbound was created with the main
+  # client's UUID as its path, so a per-client <uuid>-vx is wrong for
+  # any client but the main one (the panel's own links make exactly
+  # that mistake). Mode comes from state (XHTTP_MODE). Plain VLESS
+  # carries no encryption param (exactly the phone-proven link);
+  # ML-KEM installs (v0.1.x) keep encryption=<enkey>.
+  local uuid="$1" name="${2:-main}" mode="${XHTTP_MODE:-stream-one}"
+  # NOTE: the path default must be a separate `local` — inside one
+  # `local` statement, ${X:-$uuid-vx} expands $uuid BEFORE the sibling
+  # assignment takes effect (bash quirk: it would come out "-vx").
+  local path="${XHTTP_PATH:-$uuid-vx}"
   if [ "${VLESS_ENC:-none}" = "mlkem" ] && [ -n "${VLESS_ENKEY:-}" ]; then
-    printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
-      "$VLESS_UUID" "$TUNNEL_HOST" "$VLESS_ENKEY" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$mode" "$name"
+    printf 'vless://%s@%s:443?encryption=%s&type=xhttp&host=%s&path=%s&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
+      "$uuid" "$TUNNEL_HOST" "$VLESS_ENKEY" "$TUNNEL_HOST" "$path" "$TUNNEL_HOST" "$mode" "$name"
   else
-    printf 'vless://%s@%s:443?type=xhttp&host=%s&path=%s-vx&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
-      "$VLESS_UUID" "$TUNNEL_HOST" "$TUNNEL_HOST" "$VLESS_UUID" "$TUNNEL_HOST" "$mode" "$name"
+    printf 'vless://%s@%s:443?type=xhttp&host=%s&path=%s&security=tls&sni=%s&mode=%s&fp=chrome#%s' \
+      "$uuid" "$TUNNEL_HOST" "$TUNNEL_HOST" "$path" "$TUNNEL_HOST" "$mode" "$name"
   fi
+}
+
+client_link() {
+  # client_link <name> — the main client's link (kept for compatibility).
+  client_link_for "${VLESS_UUID:-}" "${1:-main}"
 }
 
 cmd_show() {
@@ -1509,6 +1604,45 @@ cmd_show() {
   echo "Tunnel:   ${TUNNEL_NAME:-filter3xui}  -> $TUNNEL_HOST"
   echo
   echo "Clients use v2rayNG or Hiddify. XHTTP does NOT work in SFA/sing-box."
+}
+
+cmd_clients() {
+  # cmd_clients — print the WORKING tunnel link for every client of the
+  # XHTTP inbound. The panel's own links do NOT work behind a tunnel
+  # (proven live 2026-12-06): the panel builds links for a direct
+  # connection — its access hostname + the inbound's raw port + the
+  # inbound's stream security (none, because TLS ends at the Cloudflare
+  # edge, not at Xray). No panel setting fixes that: the port in a
+  # generated link is always inbound.Port and the security params always
+  # come from the inbound's streamSettings (3x-ui subService.go
+  # genVlessLink; frontend inbound-link.ts resolveAddr). A per-inbound
+  # Share address strategy = Custom, or the subDomain setting, only
+  # changes the HOST — the port stays 13088 and security stays empty.
+  # So after creating a user in the panel UI, run this to get that
+  # user's working link; paste it into v2rayNG or Hiddify.
+  load_state
+  print_banner
+  if [ -z "${TUNNEL_HOST:-}" ]; then
+    fail "no tunnel hostname in state — run install first"
+    return 1
+  fi
+  local lines
+  lines=$(db_xhttp_clients) || {
+    warn "no clients in the XHTTP inbound (inbound ${INBOUND_ID:-?} on :${XHTTP_PORT:-?}) — create a user in the panel first, then run this again"
+    return 1
+  }
+  echo "Working tunnel links — one per client of the XHTTP inbound."
+  echo "The panel's own links do NOT work behind a tunnel (wrong host,"
+  echo "raw port 13088, no TLS). Use these instead."
+  echo
+  local uuid email path mode
+  while IFS=$'\t' read -r uuid email path mode; do
+    [ -n "$uuid" ] || continue
+    echo "$email:"
+    XHTTP_PATH="$path" XHTTP_MODE="${mode:-${XHTTP_MODE:-packet-up}}" client_link_for "$uuid" "$email"
+    echo
+  done <<< "$lines"
+  return 0
 }
 
 cmd_status() {
@@ -1624,6 +1758,8 @@ Usage: filter3xui <command>
   tunnel-setup   Save a dashboard tunnel run token and start the tunnel
   status         Health checks: panel, XHTTP inbound, tunnel
   show           Panel URL + login, ports, tunnel hostname, client link
+  clients        Working tunnel links, one per client of the XHTTP inbound
+                 (the panel's own links do not work behind a tunnel)
   backup         Back up the 3x-ui DB + state to the server
   restore        Restore a backup (lists on-server backups by number)
   update-3xui    Update 3x-ui (says "already latest" and stops when it is)
@@ -1643,14 +1779,15 @@ cmd_menu() {
     echo " 1) install       2) status        3) show"
     echo " 4) tunnel-setup  5) backup        6) restore"
     echo " 7) update-3xui  8) uninstall     9) version"
-    echo " 0) exit"
+    echo "10) clients      0) exit"
     echo
     local sel
-    read -r -p "Select [0-9]: " sel || return 0
+    read -r -p "Select [0-10]: " sel || return 0
     case "$sel" in
       1) cmd_install ;; 2) cmd_status ;; 3) cmd_show ;;
       4) cmd_tunnel_setup ;; 5) cmd_backup ;; 6) cmd_restore ;;
       7) cmd_update_3xui ;; 8) cmd_uninstall ;; 9) cmd_version ;;
+      10) cmd_clients ;;
       0|q|quit|exit) return 0 ;;
       *) echo "unknown selection: $sel" ;;
     esac
@@ -1665,6 +1802,7 @@ case "${1:-menu}" in
   tunnel-setup) cmd_tunnel_setup ;;
   status)       cmd_status ;;
   show)         cmd_show ;;
+  clients)      cmd_clients ;;
   backup)       cmd_backup ;;
   restore)      cmd_restore ;;
   uninstall)    cmd_uninstall ;;

@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.6 — 2026-12-06
+
+- FIX: links copied from the 3x-ui panel UI do NOT work behind a Cloudflare
+  Tunnel (proven live 2026-12-06: the installer's own link worked, the
+  panel's link for the same client did not). Three things are wrong with
+  a panel link: (1) the host is the PANEL hostname instead of the XHTTP
+  tunnel hostname, (2) the port is the inbound's raw port (13088, only
+  reachable on localhost) instead of 443, (3) security is empty — no
+  TLS, no SNI, no Host header, no fingerprint. Root cause, verified
+  against the 3x-ui v3.12 source: the panel generates links for a DIRECT
+  connection — the subscription generator (subService.go genVlessLink)
+  always uses inbound.Port and takes security/sni/fp only from the
+  inbound's streamSettings, and the UI copy-link (frontend
+  inbound-link.ts resolveAddr) resolves the host from the panel access
+  host / share-address override / subDomain / webDomain. A per-inbound
+  Share address strategy = Custom or the subDomain setting fixes ONLY
+  the host — the port stays 13088 and security stays empty — so no
+  panel setting can emit the correct tunnel link. The installer does
+  NOT set any of those (and never sets webDomain: it installs a strict
+  Host-header check on the panel, wrong host → 403).
+- NEW: `filter3xui clients` (menu item 10) prints the WORKING tunnel
+  link for every client of the XHTTP inbound, read from the panel DB
+  (UUID + email). One link per client: tunnel hostname :443,
+  security=tls, sni/host/fp, mode from the inbound, and — important —
+  the path is the INBOUND's xhttp path (shared by all clients), not
+  per-client <uuid>-vx (the panel's links make that mistake too). A
+  client added in the panel UI appears on the next run; disabled
+  clients are skipped. `show` already printed the main client's link;
+  the summary now also points at `clients` for users created in the
+  panel.
+- WARN: the installer now warns when the panel hostname is a subdomain
+  of the tunnel hostname (e.g. panel.x3.example.com under
+  x3.example.com). Cloudflare's free Universal SSL wildcard covers only
+  ONE label below the zone apex, so a third-level panel hostname has no
+  valid edge certificate and the panel URL fails in the browser with
+  ERR_SSL_VERSION_OR_CIPHER_MISMATCH (proven live 2026-12-06; renaming
+  to the sibling x3panel.example.com fixed it). A warning, not a
+  refusal — a paid Advanced Certificate covers deeper names.
+- Tests: 140 → 151 (clients output shape, shared inbound path, later
+  client appears, disabled client skipped, missing DB, third-level
+  warning triggers / second-level does not, client_link_for path
+  override). Also fixed a real bug the new tests caught: in
+  client_link_for, ${XHTTP_PATH:-$uuid-vx} inside a single `local`
+  statement expanded $uuid BEFORE the sibling assignment took effect,
+  producing "path=-vx" — the path default is now a separate `local`.
+
 ## 0.2.5 — 2026-12-05
 
 - FIX: the panel API login failed on a pre-existing install ("could not
