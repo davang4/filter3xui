@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.4.2 — 2026-12-06
+
+- NEW: the panel's own subscription URL now works — copy it from the
+  panel and paste it in v2rayNG/Hiddify, the sui workflow. While the
+  panel's subURI setting is empty the panel shows
+  https://<panel-host>:<subPort>/sub/<subId>, and a Cloudflare Tunnel
+  routes by hostname only on 443, so that :2097 address can never work
+  (the edge never listens on 2097; proven live 2026-12-06). The
+  installer now sets the panel's subURI setting (DB key "subURI") to
+  the rewrite-service base https://<sub-host>/<subPath>/ after step 9
+  (and in `filter3xui deploy-sub`): the panel's BuildURLs uses subURI
+  verbatim as the subscription base (configuredURI + subId; 3x-ui
+  subService.go buildSingleURL/joinPathWithID), so the panel's own sub
+  URL becomes the working one. The panel reads subURI from the DB on
+  every subscription request (getSetting does a DB query, no cache —
+  3x-ui setting.go), so no panel restart is needed. The write is a
+  direct DB upsert with a busy timeout + retry (x-ui is running at
+  that point) and is verified by reading it back; it is idempotent
+  (skipped when already correct). subPort stays 2097 and
+  subJsonURI/subClashURI are untouched (base64 /sub/ only). On failure
+  it warns loudly with the exact fallback (the URL from `sudo
+  filter3xui clients` still works) instead of silently continuing.
+  `show` / `clients` now note whether the panel's own subscription
+  works. The panel's own LINKS still do not work behind a tunnel
+  (wrong host, raw port, no TLS) — only the subscription was fixed.
+- Tests: subURI exact value (host + live subPath, trailing slash,
+  plain string), the /sub/ fallback for an empty subPath, a loud
+  failure with the fallback (missing DB), a DB lock waited out
+  (busy timeout) and a lock held past the retry budget failing
+  loudly, the install calling it after step 9, deploy-sub calling
+  it, and the show/summary note flipping with the DB state.
+
 ## 0.4.1 — 2026-12-06
 
 - FIX: a re-run left x-ui STOPPED and the rewrite service never deployed.

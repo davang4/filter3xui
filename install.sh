@@ -7,7 +7,9 @@
 # rewrite service that serves each user a rewritten subscription on the
 # user's OWN domain (the panel's own subscription has the same three
 # faults as its direct links, so the service fetches it from the panel
-# on localhost and rewrites it to the tunnel form), and prints the panel
+# on localhost and rewrites it to the tunnel form; v0.4.2 also sets the
+# panel's subURI setting to the rewrite-service base, so the sub URL the
+# panel itself shows is the working one), and prints the panel
 # URL with username/password plus the client config link and the main
 # client's subscription URL. Without an API token it falls back to a
 # dashboard tunnel run token, or to panel-only install with
@@ -17,7 +19,7 @@
 #   cd filter3xui-main && sudo bash install.sh install
 # After install the global command is: sudo filter3xui
 
-FILTER3XUI_VERSION="0.4.1"
+FILTER3XUI_VERSION="0.4.2"
 XUI_PIN_FALLBACK="v3.11.0"
 
 if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -714,6 +716,145 @@ else:
 db.commit()
 PYEOF
   [ "$?" -eq 0 ] || { fail "could not write the subscription port to the 3x-ui DB"; return 1; }
+}
+
+db_sub_uri() {
+  # db_sub_uri — prints the panel's subscription base URI (settings.subURI)
+  # from the 3x-ui DB, or nothing. Same value shapes as db_sub_path: a
+  # plain string or a JSON string. The panel stores it as a plain string
+  # (its saveSetting writes the value verbatim).
+  [ -f "$XUI_DB" ] || return 0
+  XUI_DB="$XUI_DB" python3 - <<'PYEOF' 2>/dev/null
+import json, os, sqlite3
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"))
+    row = db.execute("SELECT value FROM settings WHERE key='subURI'").fetchone()
+    if row and row[0] is not None:
+        v = row[0]
+        try:
+            j = json.loads(v)
+            if isinstance(j, str):
+                v = j
+        except Exception:
+            pass
+        print(str(v))
+except Exception:
+    pass
+PYEOF
+}
+
+sub_uri_base() {
+  # sub_uri_base — prints the subscription base URI the panel should
+  # show: https://<sub-host>/<subPath>/ (trailing slash), where
+  # <subPath> is the panel's live sub path from the DB, or "sub" when
+  # the DB has none. The per-user URL is this base + <subId>: the
+  # panel's buildSingleURL joins the configured subURI and the subId
+  # exactly this way (3x-ui subService.go joinPathWithID). Returns 1
+  # when the sub hostname is unknown.
+  local path
+  [ -n "${SUB_HOST:-}" ] || return 1
+  path=$(db_sub_path)
+  [ -n "$path" ] || path="sub"
+  printf 'https://%s/%s/' "$SUB_HOST" "$path"
+}
+
+panel_sub_fixed() {
+  # panel_sub_fixed — true when the panel's own subscription URL points
+  # at the rewrite service (the DB subURI equals the expected base).
+  local expected actual
+  expected=$(sub_uri_base 2>/dev/null || echo "")
+  [ -n "$expected" ] || return 1
+  actual=$(db_sub_uri 2>/dev/null || echo "")
+  [ "$actual" = "$expected" ]
+}
+
+set_db_sub_uri() {
+  # set_db_sub_uri <uri> — write the panel's subscription base URI into
+  # the 3x-ui DB (settings.subURI) as a plain string, exactly as the
+  # panel's own saveSetting does (upsert). The panel reads subURI from
+  # the DB on every subscription-link request (getSetting does a DB
+  # query, no cache — 3x-ui setting.go), so the new value takes effect
+  # with NO panel restart. x-ui is RUNNING when this is called (step 9
+  # runs after start_xui), so the write can hit a database lock: python
+  # sqlite3 connects with a busy timeout (F3X_SUBURI_DB_TIMEOUT, default
+  # 30s) and the write is retried (F3X_SUBURI_RETRIES, default 3).
+  # Verifies by reading the value back; returns 1 when the stored value
+  # does not match, so the caller never reports success on a write that
+  # did not land.
+  local uri="$1" timeout="${F3X_SUBURI_DB_TIMEOUT:-30}" tries="${F3X_SUBURI_RETRIES:-3}" attempt=0 rc=0
+  [ -f "$XUI_DB" ] || { fail "3x-ui DB not found at $XUI_DB"; return 1; }
+  while [ "$attempt" -lt "$tries" ]; do
+    attempt=$((attempt+1))
+    XUI_DB="$XUI_DB" FILTER3XUI_SUB_URI="$uri" FILTER3XUI_SUBURI_TIMEOUT="$timeout" python3 - <<'PYEOF'
+import os, sqlite3, sys
+uri = os.environ["FILTER3XUI_SUB_URI"]
+timeout = float(os.environ.get("FILTER3XUI_SUBURI_TIMEOUT", "30"))
+try:
+    db = sqlite3.connect(os.environ.get("XUI_DB", "/etc/x-ui/x-ui.db"), timeout=timeout)
+    db.execute("PRAGMA busy_timeout = %d" % int(timeout * 1000))
+    row = db.execute("SELECT value FROM settings WHERE key='subURI'").fetchone()
+    if row is None:
+        db.execute("INSERT INTO settings(key, value) VALUES('subURI', ?)", (uri,))
+    else:
+        db.execute("UPDATE settings SET value=? WHERE key='subURI'", (uri,))
+    db.commit()
+except sqlite3.OperationalError:
+    sys.exit(2)
+PYEOF
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      if [ "$(db_sub_uri)" = "$uri" ]; then return 0; fi
+      fail "subURI write did not stick in the 3x-ui DB (read back a different value)"
+      return 1
+    fi
+    if [ "$rc" -ne 2 ]; then
+      fail "could not write subURI to the 3x-ui DB (python failed, rc=$rc)"
+      return 1
+    fi
+    [ "$attempt" -lt "$tries" ] && sleep 1
+  done
+  fail "could not write subURI to the 3x-ui DB after $tries tries (database is locked or unwritable — retry: sudo filter3xui deploy-sub)"
+  return 1
+}
+
+set_panel_sub_uri() {
+  # set_panel_sub_uri — point the panel's own subscription URL at the
+  # local rewrite service (v0.4.2), so the sub a user copies FROM THE
+  # PANEL works — the sui workflow (copy from the panel, paste in
+  # v2rayNG/Hiddify). While subURI is empty the panel shows
+  # https://<panel-host>:<subPort>/sub/<subId>, and a Cloudflare Tunnel
+  # routes by hostname only on 443, so that :2097 address can never
+  # work — the edge never listens on 2097 (proven live 2026-12-06).
+  # The panel has a subURI setting (DB key "subURI", default "") and its
+  # BuildURLs uses it VERBATIM as the subscription base (configuredURI
+  # + subId; 3x-ui subService.go buildSingleURL/joinPathWithID),
+  # falling back to the :port address only when it is empty. So set
+  # subURI to the rewrite-service base https://<SUB_HOST>/<subPath>/
+  # and the panel's own sub URL becomes the working one. The panel reads
+  # subURI from the DB on every subscription request (getSetting does a
+  # DB query, no cache — 3x-ui setting.go), so no panel restart is
+  # needed. subPort stays 2097 and subJsonURI/subClashURI are untouched
+  # (base64 /sub/ only; v2rayNG/Hiddify). Idempotent: when subURI
+  # already equals the expected value, the write is skipped. On failure
+  # it warns LOUDLY (never silently) with the exact fallback; it does
+  # not abort the install, because the rewrite service itself still
+  # works and `clients` prints the URL.
+  local expected actual
+  expected=$(sub_uri_base) || {
+    warn "could not work out the panel subscription base URL (no sub hostname in state or no sub path in the DB) — the panel's own sub still points at :${SUB_PORT:-2097} and does NOT work; use the URL from: sudo filter3xui clients"
+    return 1
+  }
+  actual=$(db_sub_uri)
+  if [ "$actual" = "$expected" ]; then
+    info "panel subscription URL already points at the rewrite service (${expected}<subId>)"
+    return 0
+  fi
+  if set_db_sub_uri "$expected"; then
+    info "panel subscription URL now points at the rewrite service: ${expected}<subId> — copy it from the panel and paste it in v2rayNG / Hiddify"
+    return 0
+  fi
+  warn "could not set the panel's subscription URL (subURI) to $expected — the panel's own sub still points at :${SUB_PORT:-2097} and does NOT work; use the URL from: sudo filter3xui clients (or retry: sudo filter3xui deploy-sub)"
+  return 1
 }
 
 detect_existing_xui() {
@@ -1456,9 +1597,16 @@ print_summary() {
     echo " Subscription (main):"
     echo " $sub_url"
   fi
-  echo " Clients:  the panel's own links do NOT work behind a tunnel;"
-  echo "           run 'sudo filter3xui clients' for one working link per user"
-  echo "           and that user's subscription URL (v2rayNG / Hiddify)"
+  echo " Clients:  the panel's own LINKS do NOT work behind a tunnel;"
+  echo "           run 'sudo filter3xui clients' for one working link per user."
+  if panel_sub_fixed; then
+    echo " Panel sub:  the panel's own subscription URL now works — it"
+    echo "           points at the rewrite service on your own domain, so"
+    echo "           copy it from the panel and paste it in v2rayNG / Hiddify."
+  else
+    echo " Panel sub:  the panel's own subscription URL does NOT work yet;"
+    echo "           use the one from 'sudo filter3xui clients' instead."
+  fi
   if [ -n "${PANEL_HOST:-}" ] && ! tunnel_is_up; then
     echo " Tunnel:   not connected — run: sudo filter3xui tunnel-setup"
   fi
@@ -1942,6 +2090,18 @@ cmd_install() {
   # those until the service is up.
   deploy_sub_service || { fail "subscription rewrite service did not come up — direct links still work, but per-user subscriptions will not; retry it alone with: sudo filter3xui deploy-sub (or check: journalctl -u filter3xui-sub.service -n 30)"; return 1; }
 
+  # --- 9b. Point the panel's own subscription at the rewrite service
+  # (v0.4.2): the panel's displayed sub URL is
+  # https://<panel-host>:<subPort>/sub/<subId> while subURI is empty,
+  # and a tunnel cannot route :2097 (the edge listens on 443 only), so
+  # the panel's sub can never work that way (proven live 2026-12-06).
+  # Setting subURI to the rewrite-service base makes the panel's own
+  # sub URL the working one — the sui workflow (copy from the panel,
+  # paste in the app). A failure is a loud warning inside
+  # set_panel_sub_uri, not an abort: the rewrite service still works
+  # and `clients` prints the URL.
+  set_panel_sub_uri || true
+
   # --- 10. The deliverable.
   verify_services || return 1
   print_summary
@@ -2023,23 +2183,26 @@ cmd_show() {
 cmd_clients() {
   # cmd_clients — print the WORKING tunnel link AND the per-user
   # subscription URL for every client of the XHTTP inbound. The panel's
-  # own links (and its own subscription) do NOT work behind a tunnel
-  # (proven live 2026-12-06): the panel builds links for a direct
-  # connection — its access hostname + the inbound's raw port + the
-  # inbound's stream security (none, because TLS ends at the Cloudflare
-  # edge, not at Xray). No panel setting fixes that: the port in a
-  # generated link is always inbound.Port and the security params always
-  # come from the inbound's streamSettings (3x-ui subService.go
-  # genVlessLink; frontend inbound-link.ts resolveAddr). A per-inbound
-  # Share address strategy = Custom, or the subDomain setting, only
-  # changes the HOST — the port stays 13088 and security stays empty.
-  # So after creating a user in the panel UI, run this to get that
-  # user's working link and subscription URL; paste either into v2rayNG
-  # or Hiddify. The subscription URL goes through the local rewrite
-  # service (sub_rewrite.py), which fetches the panel's subscription
-  # from the panel on localhost and rewrites it to the tunnel form on
-  # every fetch. When the service is not running yet, only the direct
-  # link is shown (re-run install to start it).
+  # own LINKS do NOT work behind a tunnel (proven live 2026-12-06): the
+  # panel builds links for a direct connection — its access hostname +
+  # the inbound's raw port + the inbound's stream security (none,
+  # because TLS ends at the Cloudflare edge, not at Xray). No panel
+  # setting fixes that: the port in a generated link is always
+  # inbound.Port and the security params always come from the inbound's
+  # streamSettings (3x-ui subService.go genVlessLink; frontend
+  # inbound-link.ts resolveAddr). A per-inbound Share address strategy
+  # = Custom, or the subDomain setting, only changes the HOST — the port
+  # stays 13088 and security stays empty. The panel's own SUBSCRIPTION,
+  # though, now works (v0.4.2): the installer sets the panel's subURI
+  # setting to the rewrite-service base, so the sub URL the panel shows
+  # is the same working URL printed here — copy it from the panel, or
+  # use the one below. So after creating a user in the panel UI, run
+  # this to get that user's working link and subscription URL; paste
+  # either into v2rayNG or Hiddify. The subscription URL goes through
+  # the local rewrite service (sub_rewrite.py), which fetches the
+  # panel's subscription from the panel on localhost and rewrites it to
+  # the tunnel form on every fetch. When the service is not running yet,
+  # only the direct link is shown (re-run install to start it).
   load_state
   print_banner
   if [ -z "${TUNNEL_HOST:-}" ]; then
@@ -2052,8 +2215,15 @@ cmd_clients() {
     return 1
   }
   echo "Working tunnel links + per-user subscriptions — one per client of the XHTTP inbound."
-  echo "The panel's own links and subscription do NOT work behind a tunnel (wrong host,"
+  echo "The panel's own LINKS do NOT work behind a tunnel (wrong host,"
   echo "raw port 13088, no TLS). Use these instead."
+  if panel_sub_fixed; then
+    echo "The panel's own subscription URL now shows the same working URL"
+    echo "(it points at the rewrite service on your own domain) — copy it"
+    echo "from the panel, or use the one below."
+  else
+    echo "The panel's own subscription URL does NOT work yet — use the one below."
+  fi
   echo
   local uuid email path mode subid sub_url
   while IFS=$'\t' read -r uuid email path mode subid; do
@@ -2087,6 +2257,10 @@ cmd_deploy_sub() {
   [ -n "${SUB_HOST:-}" ] || { fail "no subscription hostname in state — run: sudo filter3xui install"; return 1; }
   [ -f "$XUI_DB" ] || { fail "3x-ui DB not found at $XUI_DB — run: sudo filter3xui install"; return 1; }
   deploy_sub_service || { fail "subscription rewrite service did not come up — check: journalctl -u filter3xui-sub.service -n 30"; return 1; }
+  # Point the panel's own subscription at the rewrite service too
+  # (v0.4.2) — a failure is a loud warning inside set_panel_sub_uri,
+  # not an abort: the service still works and `clients` prints the URL.
+  set_panel_sub_uri || true
   return 0
 }
 
@@ -2223,7 +2397,8 @@ Usage: filter3xui <command>
   show           Panel URL + login, ports, tunnel hostname, client link
   clients        Working tunnel links + per-user subscription URLs, one
                  per client of the XHTTP inbound (the panel's own links
-                 and subscription do not work behind a tunnel)
+                 do not work behind a tunnel; its subscription now
+                 points at the rewrite service)
   deploy-sub     Deploy (or redeploy) just the subscription rewrite
                  service, without re-running the whole install
   backup         Back up the 3x-ui DB + state to the server

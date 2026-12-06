@@ -159,9 +159,12 @@ correct config — a small local service on the server
 (`filter3xui-sub.service`) fetches the panel's subscription on
 localhost and rewrites it into the tunnel form. The subscription lives
 on your own domain (the sub hostname), not on a Cloudflare address.
-Do NOT use the panel's own subscription URL — it has the same three
-problems as the panel's links, and its address carries the sub port,
-which a tunnel cannot route by hostname. A client added in the panel
+The panel's own subscription URL now shows the same working URL, too:
+the installer sets the panel's `subURI` setting to the rewrite-service
+base (`https://<sub-host>/<subPath>/`), so the sub you copy FROM THE
+PANEL works — the same copy-paste workflow as s-ui. (The panel's own
+LINKS still do not work behind a tunnel — wrong host, raw port, no TLS;
+only the subscription was fixed.) A client added in the panel
 appears on the next run. Client apps: **v2rayNG or
 Hiddify**. XHTTP does NOT work in SFA/sing-box. The 3x-ui subscription
 serves Xray JSON, not sing-box JSON.

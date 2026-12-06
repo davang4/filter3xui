@@ -1697,6 +1697,135 @@ grep -q 'deploy-sub)   cmd_deploy_sub' install.sh && ok "dispatch has a deploy-s
 grep -q '11) cmd_deploy_sub' install.sh && ok "menu has deploy-sub (11)" || bad "menu has deploy-sub (11)"
 grep -q 'deploy-sub     Deploy (or redeploy) just the subscription rewrite' install.sh && ok "help lists deploy-sub" || bad "help lists deploy-sub"
 
+# 32. v0.4.2: the panel's own subscription works via subURI.
+# 32a. set_panel_sub_uri writes the exact expected value (host + live
+# subPath, trailing slash) as a plain string, and is idempotent.
+export XUI_DB=/tmp/f3x-suburi.db SUB_HOST=sub.vpn.example.com
+rm -f "$XUI_DB"
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT)"); db.execute("INSERT INTO settings VALUES(?,?)", ("subPath", "AbCdEfGhIjKlMnOp")); db.commit()'
+[ "$(sub_uri_base)" = "https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/" ] && ok "sub_uri_base is https://<sub-host>/<subPath>/ with trailing slash" || bad "sub_uri_base is https://<sub-host>/<subPath>/ with trailing slash (got [$(sub_uri_base)])"
+if set_panel_sub_uri >/tmp/f3x-32a.out 2>&1; then
+  ok "set_panel_sub_uri succeeds on a stub DB"
+else
+  bad "set_panel_sub_uri succeeds on a stub DB (got [$(cat /tmp/f3x-32a.out)])"
+fi
+[ "$(db_sub_uri)" = "https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/" ] && ok "db_sub_uri reads back the exact expected value" || bad "db_sub_uri reads back the exact expected value (got [$(db_sub_uri)])"
+RAW=$(python3 -c 'import sqlite3; print(sqlite3.connect("/tmp/f3x-suburi.db").execute("SELECT value FROM settings WHERE key=\"subURI\"").fetchone()[0])')
+[ "$RAW" = "https://sub.vpn.example.com/AbCdEfGhIjKlMnOp/" ] && ok "subURI is stored as a plain string (not JSON-encoded)" || bad "subURI is stored as a plain string (got [$RAW])"
+if set_panel_sub_uri >/tmp/f3x-32a2.out 2>&1 && grep -q "already points at the rewrite service" /tmp/f3x-32a2.out; then
+  ok "set_panel_sub_uri is idempotent (second run skips the write)"
+else
+  bad "set_panel_sub_uri is idempotent (got [$(cat /tmp/f3x-32a2.out)])"
+fi
+panel_sub_fixed && ok "panel_sub_fixed is true after the write" || bad "panel_sub_fixed is true after the write"
+# 32b. An empty or missing subPath falls back to /sub/.
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("DELETE FROM settings WHERE key=\"subPath\""); db.execute("DELETE FROM settings WHERE key=\"subURI\""); db.commit()'
+[ "$(sub_uri_base)" = "https://sub.vpn.example.com/sub/" ] && ok "sub_uri_base falls back to /sub/ when the DB has no subPath" || bad "sub_uri_base falls back to /sub/ (got [$(sub_uri_base)])"
+if set_panel_sub_uri >/tmp/f3x-32b.out 2>&1 && [ "$(db_sub_uri)" = "https://sub.vpn.example.com/sub/" ]; then
+  ok "set_panel_sub_uri writes the /sub/ fallback"
+else
+  bad "set_panel_sub_uri writes the /sub/ fallback (got [$(db_sub_uri)], out [$(cat /tmp/f3x-32b.out)])"
+fi
+# 32c. A failed write warns LOUDLY (never silently) and names the fallback.
+export XUI_DB=/tmp/f3x-suburi-missing.db
+rm -f "$XUI_DB"
+if set_panel_sub_uri >/tmp/f3x-32c.out 2>&1; then
+  bad "set_panel_sub_uri must fail when the DB is missing"
+else
+  if grep -q "sudo filter3xui clients" /tmp/f3x-32c.out && grep -q "could not set the panel's subscription URL" /tmp/f3x-32c.out; then
+    ok "set_panel_sub_uri fails loudly with the fallback when the DB is missing"
+  else
+    bad "set_panel_sub_uri fails loudly with the fallback (got [$(cat /tmp/f3x-32c.out)])"
+  fi
+fi
+panel_sub_fixed && bad "panel_sub_fixed must be false when subURI is not set" || ok "panel_sub_fixed is false when subURI is not set"
+# 32d. A locked DB: the write waits out the lock (busy timeout) and
+# succeeds. The lock is held by a background writer that signals when
+# the lock is actually held.
+export XUI_DB=/tmp/f3x-suburi.db
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("DELETE FROM settings WHERE key=\"subURI\""); db.commit()'
+rm -f /tmp/f3x-lock-held
+python3 -c '
+import sqlite3, time
+db = sqlite3.connect("/tmp/f3x-suburi.db")
+db.execute("BEGIN IMMEDIATE")
+open("/tmp/f3x-lock-held", "w").close()
+time.sleep(2)
+db.commit()
+' &
+LOCK_PID=$!
+for _ in $(seq 1 50); do [ -f /tmp/f3x-lock-held ] && break; sleep 0.1; done
+if F3X_SUBURI_DB_TIMEOUT=10 F3X_SUBURI_RETRIES=3 set_panel_sub_uri >/tmp/f3x-32d.out 2>&1 && [ "$(db_sub_uri)" = "https://sub.vpn.example.com/sub/" ]; then
+  ok "set_panel_sub_uri waits out a short DB lock and succeeds"
+else
+  bad "set_panel_sub_uri waits out a short DB lock and succeeds (got [$(db_sub_uri)], out [$(cat /tmp/f3x-32d.out)])"
+fi
+wait $LOCK_PID 2>/dev/null
+rm -f /tmp/f3x-lock-held
+# 32e. A lock held past the retry budget fails LOUDLY with the fallback,
+# and the value stays unset.
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("DELETE FROM settings WHERE key=\"subURI\""); db.commit()'
+rm -f /tmp/f3x-lock-held2
+python3 -c '
+import sqlite3, time
+db = sqlite3.connect("/tmp/f3x-suburi.db")
+db.execute("BEGIN IMMEDIATE")
+open("/tmp/f3x-lock-held2", "w").close()
+time.sleep(6)
+db.commit()
+' &
+LOCK_PID=$!
+for _ in $(seq 1 50); do [ -f /tmp/f3x-lock-held2 ] && break; sleep 0.1; done
+if F3X_SUBURI_DB_TIMEOUT=1 F3X_SUBURI_RETRIES=2 set_panel_sub_uri >/tmp/f3x-32e.out 2>&1; then
+  bad "set_panel_sub_uri must fail when the DB stays locked past the retry budget"
+else
+  if grep -q "sudo filter3xui clients" /tmp/f3x-32e.out && [ -z "$(db_sub_uri)" ]; then
+    ok "a lock held past the budget fails loudly with the fallback, value stays unset"
+  else
+    bad "a lock held past the budget fails loudly (got [$(cat /tmp/f3x-32e.out)], value [$(db_sub_uri)])"
+  fi
+fi
+kill $LOCK_PID 2>/dev/null; wait $LOCK_PID 2>/dev/null
+rm -f /tmp/f3x-lock-held2
+# 32f. The install points the panel sub at the rewrite service after
+# step 9 (deploy_sub_service), and deploy-sub does the same.
+STEP9_LINE=$(grep -n 'deploy_sub_service ||' install.sh | head -1 | cut -d: -f1)
+VERIFY_LINE=$(grep -n 'verify_services || return 1' install.sh | head -1 | cut -d: -f1)
+if sed -n "${STEP9_LINE},${VERIFY_LINE}p" install.sh | grep -q 'set_panel_sub_uri'; then
+  ok "install sets the panel subURI after step 9 (before the final gate)"
+else
+  bad "install sets the panel subURI after step 9"
+fi
+if sed -n '/^cmd_deploy_sub()/,/^}/p' install.sh | grep -q 'set_panel_sub_uri'; then
+  ok "deploy-sub also points the panel sub at the rewrite service"
+else
+  bad "deploy-sub also points the panel sub at the rewrite service"
+fi
+# 32g. show/summary notes the panel sub works when subURI is set, and
+# that it does not work when it is not.
+D=/tmp/f3x-32g; rm -rf "$D"; mkdir -p "$D"
+STATE="$D/state.env"
+export TUNNEL_HOST=vpn.example.com PANEL_HOST=panel.vpn.example.com PANEL_PORT=2053 PANEL_SCHEME=http CLIENT_SUBID=AAAAAAAAAAAAAAAA VLESS_UUID=11111111-2222-3333-4444-555555555555 XHTTP_MODE=packet-up VLESS_ENC=none
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", ("subURI", "https://sub.vpn.example.com/sub/")); db.commit()'
+save_state
+XUI_RESULT=/tmp/f3x-32g-result.env
+printf 'XUI_USERNAME=davang\nXUI_PASSWORD=testpass123\nXUI_PANEL_PORT=2053\nXUI_WEB_BASE_PATH=/AbCdEfGh/\n' > "$XUI_RESULT"
+OUT=$(print_summary 2>&1)
+if echo "$OUT" | grep -q "panel's own subscription URL now works"; then
+  ok "summary notes the panel sub works when subURI is set"
+else
+  bad "summary notes the panel sub works when subURI is set (got [$OUT])"
+fi
+python3 -c 'import sqlite3; db=sqlite3.connect("/tmp/f3x-suburi.db"); db.execute("DELETE FROM settings WHERE key=\"subURI\""); db.commit()'
+OUT=$(print_summary 2>&1)
+if echo "$OUT" | grep -q "panel's own subscription URL does NOT work yet"; then
+  ok "summary notes the panel sub does not work when subURI is not set"
+else
+  bad "summary notes the panel sub does not work when subURI is not set (got [$OUT])"
+fi
+unset XUI_DB SUB_HOST TUNNEL_HOST PANEL_HOST PANEL_PORT PANEL_SCHEME CLIENT_SUBID VLESS_UUID XHTTP_MODE VLESS_ENC STATE XUI_RESULT D
+rm -rf /tmp/f3x-32g /tmp/f3x-32g-result.env /tmp/f3x-suburi.db /tmp/f3x-suburi-missing.db
+
 echo
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
